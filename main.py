@@ -106,12 +106,13 @@ def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
 
 
 async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
-    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a shared WebSocket."""
+    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a WebSocket."""
     results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
         sym: {"1h": None, "15m": None} for sym in symbols
     }
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
     }
     req_counter = 1
 
@@ -119,6 +120,7 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
         try:
             async with websockets.connect(
                 ws_url,
+                origin="https://app.deriv.com",
                 additional_headers=headers,
                 open_timeout=20,
                 close_timeout=5,
