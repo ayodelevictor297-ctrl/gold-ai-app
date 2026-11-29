@@ -106,23 +106,34 @@ def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
     return df.reset_index(drop=True) if len(df) > 0 else None
 
 
+def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
+    if not candles:
+        return None
+    df = pd.DataFrame(candles)
+    for col in ["open", "high", "low", "close"]:
+        if col not in df.columns:
+            return None
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=["open", "high", "low", "close"], inplace=True)
+    return df.reset_index(drop=True) if len(df) > 0 else None
+
+
 async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
-    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over one shared WebSocket."""
+    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a WebSocket."""
     results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
         sym: {"1h": None, "15m": None} for sym in symbols
     }
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SignalProEngine/1.0",
-        "Origin": "https://app.deriv.com",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    now_ts = int(time.time())
+    req_counter = 1
 
     for ws_url in DERIV_ENDPOINTS:
         try:
             async with websockets.connect(
                 ws_url,
                 additional_headers=headers,
-                open_timeout=15,
+                open_timeout=20,
                 close_timeout=5,
             ) as ws:
                 for sym in symbols:
@@ -133,34 +144,37 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
                             "ticks_history": sym,
                             "adjust_start_time": 1,
                             "count": count,
-                            "start": now_ts - (granularity * (count + 10)),
                             "end": "latest",
                             "granularity": granularity,
                             "style": "candles",
+                            "req_id": req_counter,
                         }
+                        req_counter += 1
                         await ws.send(json.dumps(payload))
-                        raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=20)
                         data = json.loads(raw)
 
                         if "error" in data:
                             logger.warning(
-                                f"Deriv API error on {ws_url} for {sym} ({tf_label}): {data['error'].get('message')}"
+                                f"Deriv error on {ws_url} for {sym} ({tf_label}): {data['error']}"
                             )
                             continue
 
-                        df = _candles_to_df(data.get("candles", []))
+                        candles = data.get("candles", [])
+                        logger.info(
+                            f"Deriv {sym} ({tf_label}) msg_type={data.get('msg_type')} candle_count={len(candles)}"
+                        )
+                        df = _candles_to_df(candles)
                         if df is not None:
                             results[sym][tf_label] = df
-                        await asyncio.sleep(0.15)
+                        await asyncio.sleep(0.25)
 
-            # Stop trying fallback endpoints if every symbol has both timeframes
             if all(results[s]["1h"] is not None and results[s]["15m"] is not None for s in symbols):
                 break
         except Exception as exc:
-            logger.error(f"Deriv WebSocket connection failed ({ws_url}): {exc}")
+            logger.error(f"Deriv WebSocket failed on {ws_url}: {type(exc).__name__}: {exc}")
 
     return results
-
 
 # ---------------------------------------------------------------------------
 # Technical Indicators (EMA, RSI, ATR, ADX)
