@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 import websockets
+from websockets.typing import Origin
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import HTMLResponse
@@ -120,7 +121,7 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
         try:
             async with websockets.connect(
                 ws_url,
-                origin="https://app.deriv.com",
+                origin=Origin("https://app.deriv.com"),
                 additional_headers=headers,
                 open_timeout=20,
                 close_timeout=5,
