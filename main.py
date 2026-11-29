@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +29,11 @@ TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-DERIV_WS_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"
+
+DERIV_ENDPOINTS = [
+    "wss://ws.derivws.com/websockets/v3?app_id=1089",
+    "wss://frontend.derivws.com/websockets/v3?app_id=1089",
+]
 
 openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
@@ -89,38 +94,72 @@ def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int = 120) 
         return None
 
 
-async def fetch_deriv_candles(symbol: str, granularity: int, count: int = 120) -> Optional[pd.DataFrame]:
-    payload = {
-        "ticks_history": symbol,
-        "adjust_start_time": 1,
-        "count": count,
-        "end": "latest",
-        "granularity": granularity,
-        "style": "candles",
-    }
-    try:
-        async with websockets.connect(DERIV_WS_URL, open_timeout=15, close_timeout=5) as ws:
-            await ws.send(json.dumps(payload))
-            raw = await asyncio.wait_for(ws.recv(), timeout=15)
-            data = json.loads(raw)
-
-        if "error" in data:
-            logger.warning(f"Deriv API error for {symbol} ({granularity}s): {data['error'].get('message')}")
-            return None
-
-        candles = data.get("candles", [])
-        if not candles:
-            logger.warning(f"No candles returned from Deriv for {symbol} ({granularity}s)")
-            return None
-
-        df = pd.DataFrame(candles)
-        for col in ["open", "high", "low", "close"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-        df.dropna(subset=["open", "high", "low", "close"], inplace=True)
-        return df.reset_index(drop=True)
-    except Exception as exc:
-        logger.error(f"Deriv WebSocket failed for {symbol} ({granularity}s): {exc}")
+def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
+    if not candles:
         return None
+    df = pd.DataFrame(candles)
+    for col in ["open", "high", "low", "close"]:
+        if col not in df.columns:
+            return None
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=["open", "high", "low", "close"], inplace=True)
+    return df.reset_index(drop=True) if len(df) > 0 else None
+
+
+async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
+    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over one shared WebSocket."""
+    results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
+        sym: {"1h": None, "15m": None} for sym in symbols
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SignalProEngine/1.0",
+        "Origin": "https://app.deriv.com",
+    }
+    now_ts = int(time.time())
+
+    for ws_url in DERIV_ENDPOINTS:
+        try:
+            async with websockets.connect(
+                ws_url,
+                additional_headers=headers,
+                open_timeout=15,
+                close_timeout=5,
+            ) as ws:
+                for sym in symbols:
+                    for tf_label, granularity in [("1h", 3600), ("15m", 900)]:
+                        if results[sym][tf_label] is not None:
+                            continue
+                        payload = {
+                            "ticks_history": sym,
+                            "adjust_start_time": 1,
+                            "count": count,
+                            "start": now_ts - (granularity * (count + 10)),
+                            "end": "latest",
+                            "granularity": granularity,
+                            "style": "candles",
+                        }
+                        await ws.send(json.dumps(payload))
+                        raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                        data = json.loads(raw)
+
+                        if "error" in data:
+                            logger.warning(
+                                f"Deriv API error on {ws_url} for {sym} ({tf_label}): {data['error'].get('message')}"
+                            )
+                            continue
+
+                        df = _candles_to_df(data.get("candles", []))
+                        if df is not None:
+                            results[sym][tf_label] = df
+                        await asyncio.sleep(0.15)
+
+            # Stop trying fallback endpoints if every symbol has both timeframes
+            if all(results[s]["1h"] is not None and results[s]["15m"] is not None for s in symbols):
+                break
+        except Exception as exc:
+            logger.error(f"Deriv WebSocket connection failed ({ws_url}): {exc}")
+
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +281,10 @@ def send_telegram_message(text: str) -> None:
 # ---------------------------------------------------------------------------
 # Core High-Confluence Evaluation Engine
 # ---------------------------------------------------------------------------
-async def evaluate_asset(asset: Dict[str, str]) -> Dict[str, Any]:
+async def evaluate_asset(
+    asset: Dict[str, str],
+    deriv_cache: Dict[str, Dict[str, Optional[pd.DataFrame]]],
+) -> Dict[str, Any]:
     name = asset["name"]
     symbol = asset["symbol"]
     source = asset["source"]
@@ -252,8 +294,9 @@ async def evaluate_asset(asset: Dict[str, str]) -> Dict[str, Any]:
         df_1h = await asyncio.to_thread(fetch_twelvedata_candles, symbol, "1h", 120)
         df_15m = await asyncio.to_thread(fetch_twelvedata_candles, symbol, "15min", 120)
     else:
-        df_1h = await fetch_deriv_candles(symbol, 3600, 120)
-        df_15m = await fetch_deriv_candles(symbol, 900, 120)
+        pair_data = deriv_cache.get(symbol, {})
+        df_1h = pair_data.get("1h")
+        df_15m = pair_data.get("15m")
 
     if df_1h is None or df_15m is None or len(df_1h) < 55 or len(df_15m) < 55:
         return {
@@ -443,8 +486,11 @@ async def autonomous_market_scanner(force_broadcast: bool = False) -> None:
     global LAST_SCAN_TIME
     logger.info(f"Running High-Confluence scan across {len(ASSETS)} instruments (force={force_broadcast})...")
 
+    deriv_symbols = [a["symbol"] for a in ASSETS if a["source"] == "deriv"]
+    deriv_cache = await fetch_all_deriv_candles(deriv_symbols, count=120)
+
     for asset in ASSETS:
-        res = await evaluate_asset(asset)
+        res = await evaluate_asset(asset, deriv_cache)
         LATEST_RESULTS[asset["symbol"]] = res
 
         if res["is_signal"] or force_broadcast:
