@@ -195,6 +195,7 @@ def generate_quant_note(
     rsi: float,
     reason: str,
 ) -> str:
+    fallback = f"High-confluence {decision} structure confirmed on {asset_name}."
     if not openai_client or not decision.startswith("SIGNAL"):
         return f"Confluence evaluated for {asset_name}."
 
@@ -211,7 +212,11 @@ def generate_quant_note(
             temperature=0.3,
         )
         content = response.choices[0].message.content
-return content.strip() if content else f"High-confluence {decision} structure confirmed on {asset_name}."
+        return content.strip() if content else fallback
+    except Exception as exc:
+        logger.warning(f"OpenAI note skipped for {asset_name}: {exc}")
+        return fallback
+
 
 # ---------------------------------------------------------------------------
 # Telegram Broadcaster
