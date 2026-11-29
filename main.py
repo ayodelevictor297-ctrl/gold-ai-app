@@ -31,9 +31,17 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-DERIV_ENDPOINTS = [
-    "wss://ws.derivws.com/websockets/v3?app_id=1089",
-    "wss://frontend.derivws.com/websockets/v3?app_id=1089",
+# Temporary test credentials (rotate to env vars before live funds)
+DERIV_APP_ID = os.getenv("DERIV_APP_ID", "3561ZJZEkaRJhonlU8aeP").strip()
+DERIV_PAT = os.getenv(
+    "DERIV_TOKEN",
+    "pat_43f630fceb4d336f3ac0f4bfe43f51c767ac6cb0e447a2ffed55da030dbaba6b",
+).strip()
+
+DERIV_WS_ENDPOINTS = [
+    "wss://api.derivws.com/trading/v1/options/ws/public",
+    f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}",
+    f"wss://frontend.derivws.com/websockets/v3?app_id={DERIV_APP_ID}",
 ]
 
 openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
@@ -73,7 +81,7 @@ class DerivIngestPayload(BaseModel):
 # ---------------------------------------------------------------------------
 def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int = 120) -> Optional[pd.DataFrame]:
     if not TWELVE_DATA_API_KEY:
-        logger.error("TWELVE_DATA_API_KEY is missing.")
+        logger.error("TWELVE_DATA_API_KEY is missing in environment variables.")
         return None
 
     url = "https://api.twelvedata.com/time_series"
@@ -115,18 +123,20 @@ def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
 
 
 async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
-    """Fetch Deriv candles directly if allowed, or fall back to RELAY_CANDLE_CACHE pushed from relay."""
+    """Fetch Deriv candles via new public/PAT WebSocket endpoint, falling back to legacy WS or relay cache."""
     results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
         sym: {"1h": None, "15m": None} for sym in symbols
     }
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
+        "Authorization": f"Bearer {DERIV_PAT}",
+        "Deriv-App-ID": DERIV_APP_ID,
     }
     req_counter = 1
     direct_ok = False
 
-    for ws_url in DERIV_ENDPOINTS:
+    for ws_url in DERIV_WS_ENDPOINTS:
         try:
             async with websockets.connect(
                 ws_url,
@@ -135,6 +145,7 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
                 open_timeout=15,
                 close_timeout=5,
             ) as ws:
+                logger.info(f"Connected to Deriv WS: {ws_url}")
                 for sym in symbols:
                     for tf_label, granularity in [("1h", 3600), ("15m", 900)]:
                         if results[sym][tf_label] is not None:
@@ -157,18 +168,19 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
                             logger.warning(f"Deriv error on {ws_url} for {sym} ({tf_label}): {data['error']}")
                             continue
 
-                        df = _candles_to_df(data.get("candles", []))
+                        candles = data.get("candles", [])
+                        logger.info(f"Deriv {sym} ({tf_label}) fetched {len(candles)} candles from {ws_url}")
+                        df = _candles_to_df(candles)
                         if df is not None:
                             results[sym][tf_label] = df
-                        await asyncio.sleep(0.2)
+                        await asyncio.sleep(0.15)
 
             if all(results[s]["1h"] is not None and results[s]["15m"] is not None for s in symbols):
                 direct_ok = True
                 break
         except Exception as exc:
-            logger.warning(f"Direct Deriv WS blocked/failed on {ws_url}: {type(exc).__name__}: {exc}")
+            logger.warning(f"Deriv WS failed on {ws_url}: {type(exc).__name__}: {exc}")
 
-    # Fallback to pushed relay cache if direct WS from cloud IP failed
     if not direct_ok and RELAY_CANDLE_CACHE:
         for sym in symbols:
             cached = RELAY_CANDLE_CACHE.get(sym, {})
@@ -313,6 +325,11 @@ async def evaluate_asset(
         df_15m = pair_data.get("15m")
 
     if df_1h is None or df_15m is None or len(df_1h) < 55 or len(df_15m) < 55:
+        err_msg = (
+            "Twelve Data feed unavailable (verify TWELVE_DATA_API_KEY in Render)."
+            if source == "twelvedata"
+            else "Awaiting Deriv candle feed (check Render logs for WS status)."
+        )
         return {
             "name": name,
             "symbol": symbol,
@@ -325,7 +342,7 @@ async def evaluate_asset(
             "trend_15m": "N/A",
             "adx": 0.0,
             "rsi": 0.0,
-            "reason": "Awaiting Deriv relay candle feed (direct WS blocked on cloud IP).",
+            "reason": err_msg,
             "quant_note": f"Awaiting clean data feed for {name}.",
         }
 
