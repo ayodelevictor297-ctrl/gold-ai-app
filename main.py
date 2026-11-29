@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -106,20 +105,8 @@ def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
     return df.reset_index(drop=True) if len(df) > 0 else None
 
 
-def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
-    if not candles:
-        return None
-    df = pd.DataFrame(candles)
-    for col in ["open", "high", "low", "close"]:
-        if col not in df.columns:
-            return None
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df.dropna(subset=["open", "high", "low", "close"], inplace=True)
-    return df.reset_index(drop=True) if len(df) > 0 else None
-
-
 async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
-    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a WebSocket."""
+    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a shared WebSocket."""
     results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
         sym: {"1h": None, "15m": None} for sym in symbols
     }
@@ -175,6 +162,7 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
             logger.error(f"Deriv WebSocket failed on {ws_url}: {type(exc).__name__}: {exc}")
 
     return results
+
 
 # ---------------------------------------------------------------------------
 # Technical Indicators (EMA, RSI, ATR, ADX)
