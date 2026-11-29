@@ -210,11 +210,8 @@ def generate_quant_note(
             max_tokens=55,
             temperature=0.3,
         )
-        return response.choices[0].message.content.strip()
-    except Exception as exc:
-        logger.warning(f"OpenAI note skipped for {asset_name}: {exc}")
-        return f"High-confluence {decision} structure confirmed on {asset_name}."
-
+        content = response.choices[0].message.content
+return content.strip() if content else f"High-confluence {decision} structure confirmed on {asset_name}."
 
 # ---------------------------------------------------------------------------
 # Telegram Broadcaster
