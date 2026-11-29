@@ -8,11 +8,11 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 import websockets
-from websockets.typing import Origin
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from openai import OpenAI
+from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
 # Logging & App Configuration
@@ -29,6 +29,7 @@ TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
 DERIV_ENDPOINTS = [
     "wss://ws.derivws.com/websockets/v3?app_id=1089",
@@ -47,9 +48,11 @@ ASSETS: List[Dict[str, str]] = [
     {"name": "Volatility 10 Index", "symbol": "R_10", "source": "deriv", "category": "Synthetic"},
 ]
 
-# In-memory cache for dashboard display
+# In-memory caches
 LATEST_RESULTS: Dict[str, Dict[str, Any]] = {}
+RELAY_CANDLE_CACHE: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 LAST_SCAN_TIME: str = "Initializing..."
+LAST_RELAY_PUSH: str = "Never"
 
 # ---------------------------------------------------------------------------
 # Strategy Parameters (High-Confluence Gate)
@@ -58,6 +61,11 @@ ADX_MIN = 22.0
 RSI_LONG_MIN, RSI_LONG_MAX = 52.0, 70.0
 RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 48.0
 MIN_ATR_PCT = 0.0008  # 0.08% minimum volatility floor
+
+
+class DerivIngestPayload(BaseModel):
+    candles_by_symbol: Dict[str, Dict[str, List[Dict[str, Any]]]]
+    force_broadcast: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +92,7 @@ def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int = 120) 
             return None
 
         df = pd.DataFrame(data["values"])
-        df = df.iloc[::-1].reset_index(drop=True)  # Oldest to newest
+        df = df.iloc[::-1].reset_index(drop=True)
         for col in ["open", "high", "low", "close"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df.dropna(subset=["open", "high", "low", "close"], inplace=True)
@@ -107,7 +115,7 @@ def _candles_to_df(candles: List[Dict[str, Any]]) -> Optional[pd.DataFrame]:
 
 
 async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[str, Dict[str, Optional[pd.DataFrame]]]:
-    """Fetch 1H (3600s) and 15m (900s) candles for all Deriv symbols over a WebSocket."""
+    """Fetch Deriv candles directly if allowed, or fall back to RELAY_CANDLE_CACHE pushed from relay."""
     results: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {
         sym: {"1h": None, "15m": None} for sym in symbols
     }
@@ -116,14 +124,15 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
         "Accept-Language": "en-US,en;q=0.9",
     }
     req_counter = 1
+    direct_ok = False
 
     for ws_url in DERIV_ENDPOINTS:
         try:
             async with websockets.connect(
                 ws_url,
-                origin=Origin("https://app.deriv.com"),
+                origin="https://app.deriv.com",
                 additional_headers=headers,
-                open_timeout=20,
+                open_timeout=15,
                 close_timeout=5,
             ) as ws:
                 for sym in symbols:
@@ -141,28 +150,32 @@ async def fetch_all_deriv_candles(symbols: List[str], count: int = 120) -> Dict[
                         }
                         req_counter += 1
                         await ws.send(json.dumps(payload))
-                        raw = await asyncio.wait_for(ws.recv(), timeout=20)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=15)
                         data = json.loads(raw)
 
                         if "error" in data:
-                            logger.warning(
-                                f"Deriv error on {ws_url} for {sym} ({tf_label}): {data['error']}"
-                            )
+                            logger.warning(f"Deriv error on {ws_url} for {sym} ({tf_label}): {data['error']}")
                             continue
 
-                        candles = data.get("candles", [])
-                        logger.info(
-                            f"Deriv {sym} ({tf_label}) msg_type={data.get('msg_type')} candle_count={len(candles)}"
-                        )
-                        df = _candles_to_df(candles)
+                        df = _candles_to_df(data.get("candles", []))
                         if df is not None:
                             results[sym][tf_label] = df
-                        await asyncio.sleep(0.25)
+                        await asyncio.sleep(0.2)
 
             if all(results[s]["1h"] is not None and results[s]["15m"] is not None for s in symbols):
+                direct_ok = True
                 break
         except Exception as exc:
-            logger.error(f"Deriv WebSocket failed on {ws_url}: {type(exc).__name__}: {exc}")
+            logger.warning(f"Direct Deriv WS blocked/failed on {ws_url}: {type(exc).__name__}: {exc}")
+
+    # Fallback to pushed relay cache if direct WS from cloud IP failed
+    if not direct_ok and RELAY_CANDLE_CACHE:
+        for sym in symbols:
+            cached = RELAY_CANDLE_CACHE.get(sym, {})
+            if results[sym]["1h"] is None and cached.get("1h"):
+                results[sym]["1h"] = _candles_to_df(cached["1h"])
+            if results[sym]["15m"] is None and cached.get("15m"):
+                results[sym]["15m"] = _candles_to_df(cached["15m"])
 
     return results
 
@@ -176,11 +189,9 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     high = df["high"]
     low = df["low"]
 
-    # EMAs
     df["ema_fast"] = close.ewm(span=20, adjust=False).mean()
     df["ema_slow"] = close.ewm(span=50, adjust=False).mean()
 
-    # RSI(14) Wilder Smoothing
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -189,7 +200,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     rs = avg_gain / avg_loss.replace(0, 1e-10)
     df["rsi"] = 100 - (100 / (1 + rs))
 
-    # True Range & ATR(14)
     prev_close = close.shift(1)
     tr1 = high - low
     tr2 = (high - prev_close).abs()
@@ -197,7 +207,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
 
-    # ADX(14)
     up_move = high.diff()
     down_move = -low.diff()
     plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
@@ -316,7 +325,7 @@ async def evaluate_asset(
             "trend_15m": "N/A",
             "adx": 0.0,
             "rsi": 0.0,
-            "reason": "Insufficient market candles returned from data provider.",
+            "reason": "Awaiting Deriv relay candle feed (direct WS blocked on cloud IP).",
             "quant_note": f"Awaiting clean data feed for {name}.",
         }
 
@@ -521,6 +530,28 @@ async def startup_event() -> None:
     asyncio.create_task(autonomous_market_scanner(force_broadcast=False))
 
 
+@app.post("/ingest-deriv")
+async def ingest_deriv(
+    payload: DerivIngestPayload,
+    background_tasks: BackgroundTasks,
+    x_feed_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    global LAST_RELAY_PUSH
+    if FEED_SECRET and x_feed_secret != FEED_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid feed secret")
+
+    for sym, tf_map in payload.candles_by_symbol.items():
+        RELAY_CANDLE_CACHE[sym] = {
+            "1h": tf_map.get("1h", []),
+            "15m": tf_map.get("15m", []),
+        }
+
+    LAST_RELAY_PUSH = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    logger.info(f"Received Deriv relay candles for {len(payload.candles_by_symbol)} symbols at {LAST_RELAY_PUSH}.")
+    background_tasks.add_task(autonomous_market_scanner, payload.force_broadcast)
+    return {"status": "accepted", "symbols_cached": list(payload.candles_by_symbol.keys()), "pushed_at": LAST_RELAY_PUSH}
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> HTMLResponse:
     cards_html = ""
@@ -631,7 +662,7 @@ async def dashboard() -> HTMLResponse:
             <div class="subtitle">Gold • Bitcoin • Volatility 75, 100, 25 & 10 Indices (1H + 15m + ADX + RSI)</div>
             <a class="btn" href="/trigger-broadcast">🚀 Force Check & Broadcast Status</a>
             {cards_html}
-            <div class="footer">Last Scan: {LAST_SCAN_TIME}</div>
+            <div class="footer">Last Scan: {LAST_SCAN_TIME} | Last Deriv Relay Push: {LAST_RELAY_PUSH}</div>
         </div>
     </body>
     </html>
