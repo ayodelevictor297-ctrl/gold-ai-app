@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -25,27 +25,26 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-DERIV_APP_ID = os.getenv("DERIV_APP_ID", "3561ZJZEkaRJhonlU8aeP").strip()
-DERIV_PAT = os.getenv(
-    "DERIV_TOKEN",
-    "pat_43f630fceb4d336f3ac0f4bfe43f51c767ac6cb0e447a2ffed55da030dbaba6b",
-).strip()
-
-# High-Trust Strategy Parameters (Synthetic Indices Only)
-ADX_MIN = 20.0
-RSI_LONG_MIN, RSI_LONG_MAX = 52.0, 68.0
-RSI_SHORT_MIN, RSI_SHORT_MAX = 32.0, 48.0
-MIN_ATR_PCT = 0.0005  # 0.05% minimum movement floor
-SCAN_INTERVAL_SECONDS = 300  # 5 minutes
+# Calibrated High-Trust Parameters (70-80% Confluence Discipline)
+ADX_MIN = 18.0
+RSI_LONG_MIN, RSI_LONG_MAX = 50.0, 70.0
+RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 50.0
+MIN_ATR_PCT = 0.0004  # 0.04% movement floor
+SCAN_INTERVAL_SECONDS = 60  # Scan every 60 seconds
 
 ASSETS: List[Dict[str, str]] = [
     {"symbol": "R_75", "name": "Volatility 75 Index", "category": "Synthetic"},
+    {"symbol": "1HZ75V", "name": "Volatility 75 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_100", "name": "Volatility 100 Index", "category": "Synthetic"},
+    {"symbol": "1HZ100V", "name": "Volatility 100 (1s) Index", "category": "Synthetic 1s"},
+    {"symbol": "R_50", "name": "Volatility 50 Index", "category": "Synthetic"},
+    {"symbol": "1HZ50V", "name": "Volatility 50 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_25", "name": "Volatility 25 Index", "category": "Synthetic"},
+    {"symbol": "1HZ25V", "name": "Volatility 25 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_10", "name": "Volatility 10 Index", "category": "Synthetic"},
+    {"symbol": "1HZ10V", "name": "Volatility 10 (1s) Index", "category": "Synthetic 1s"},
 ]
 
-# In-Memory State
 RELAY_CANDLE_CACHE: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 LAST_RELAY_PUSH_UTC: str = "Never"
 LAST_SCAN_UTC: str = "Never"
@@ -69,24 +68,20 @@ def candles_to_df(raw_candles: List[Dict[str, Any]]) -> pd.DataFrame:
         if col not in df.columns:
             return pd.DataFrame()
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-    return df
+    return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-    # RSI (14)
     delta = df["close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     df["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
 
-    # ATR (14)
     prev_close = df["close"].shift(1)
     tr = pd.concat(
         [
@@ -98,7 +93,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
 
-    # ADX (14)
     up_move = df["high"].diff()
     down_move = -df["low"].diff()
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -109,25 +103,22 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_smooth
     dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
     df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0)
-
     return df
 
 
-def classify_trend(row: pd.Series, require_ema200: bool = False) -> str:
+def classify_trend(row: pd.Series) -> str:
     close = float(row["close"])
     ema20 = float(row["ema20"])
     ema50 = float(row["ema50"])
-    ema200 = float(row["ema200"])
-
-    if close > ema20 > ema50 and (not require_ema200 or close > ema200):
+    if close > ema20 and ema20 > ema50:
         return "Bullish"
-    if close < ema20 < ema50 and (not require_ema200 or close < ema200):
+    if close < ema20 and ema20 < ema50:
         return "Bearish"
     return "Neutral"
 
 
 # ==============================================================================
-# DERIV DIRECT FALLBACK + RELAY CACHE LOADER
+# DERIV DIRECT + RELAY CACHE LOADER
 # ==============================================================================
 async def fetch_deriv_direct(count: int = 120) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     result: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
@@ -154,7 +145,7 @@ async def fetch_deriv_direct(count: int = 120) -> Dict[str, Dict[str, List[Dict[
                     raw = await asyncio.wait_for(ws.recv(), timeout=10)
                     data = json.loads(raw)
                     result[sym][tf_label] = data.get("candles", [])
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.08)
     except Exception as exc:
         logger.warning(f"Direct Deriv WS unavailable ({type(exc).__name__}); using relay cache.")
     return result
@@ -175,7 +166,7 @@ async def get_all_synthetic_candles() -> Dict[str, Dict[str, List[Dict[str, Any]
 
 
 # ==============================================================================
-# HIGH-CONFLUENCE SIGNAL EVALUATION (CLOSED-CANDLE + STRUCTURE SL)
+# SIGNAL EVALUATION
 # ==============================================================================
 def evaluate_asset(
     asset: Dict[str, str],
@@ -200,7 +191,6 @@ def evaluate_asset(
             "trend_15m": "N/A",
             "adx": 0.0,
             "rsi": 0.0,
-            "atr_pct": 0.0,
             "entry": None,
             "sl": None,
             "tp1": None,
@@ -215,20 +205,21 @@ def evaluate_asset(
     df_1h = compute_indicators(df_1h)
     df_15m = compute_indicators(df_15m)
 
-    # Use last COMPLETED 15m candle (-2) to avoid false mid-candle spikes
+    # Evaluate last completed 15m bar (-2) so signals do not fire on unclosed wicks
     bar_1h = df_1h.iloc[-2]
     bar_15m = df_15m.iloc[-2]
-    prev_15m = df_15m.iloc[-3]
 
     price = float(bar_15m["close"])
+    open_15m = float(bar_15m["open"])
     adx = float(bar_15m["adx"])
     rsi = float(bar_15m["rsi"])
     atr = float(bar_15m["atr"])
     atr_pct = (atr / price) if price > 0 else 0.0
 
-    trend_1h = classify_trend(bar_1h, require_ema200=True)
-    trend_15m = classify_trend(bar_15m, require_ema200=False)
+    trend_1h = classify_trend(bar_1h)
+    trend_15m = classify_trend(bar_15m)
     bar_epoch = str(bar_15m.get("epoch", len(df_15m)))
+    decimals = 4 if price < 1000 else 2
 
     base = {
         "symbol": sym,
@@ -239,7 +230,6 @@ def evaluate_asset(
         "trend_15m": trend_15m,
         "adx": round(adx, 1),
         "rsi": round(rsi, 2),
-        "atr_pct": round(atr_pct * 100, 3),
         "entry": None,
         "sl": None,
         "tp1": None,
@@ -249,7 +239,6 @@ def evaluate_asset(
         "bar_id": bar_epoch,
     }
 
-    # Gate 1: Volatility floor
     if atr_pct < MIN_ATR_PCT:
         return {
             **base,
@@ -259,7 +248,6 @@ def evaluate_asset(
             "note": f"Market too quiet on {name}.",
         }
 
-    # Gate 2: Trend strength (ADX)
     if adx < ADX_MIN:
         return {
             **base,
@@ -269,7 +257,6 @@ def evaluate_asset(
             "note": f"Standing aside on {name} until trend strengthens.",
         }
 
-    # Gate 3: Multi-timeframe alignment (1H EMA200+20+50 + 15m EMA20+50)
     if trend_1h == "Neutral" or trend_15m == "Neutral" or trend_1h != trend_15m:
         return {
             **base,
@@ -279,88 +266,76 @@ def evaluate_asset(
             "note": f"1H and 15m trends not aligned on {name}.",
         }
 
-    # Gate 4: Closed-candle momentum & RSI confirmation
     recent_window = df_15m.iloc[-12:-1]
-    decimals = 4 if price < 1000 else 2
 
     if trend_1h == "Bullish" and trend_15m == "Bullish":
-        candle_confirms = float(bar_15m["close"]) > float(bar_15m["open"]) and float(bar_15m["close"]) > float(prev_15m["high"])
         if not (RSI_LONG_MIN <= rsi <= RSI_LONG_MAX):
             return {
                 **base,
                 "decision": "WAIT (RSI FILTER)",
                 "signal": None,
-                "reason": f"Bullish trend, but RSI {rsi:.1f} outside {RSI_LONG_MIN:.0f}-{RSI_LONG_MAX:.0f} safe zone.",
-                "note": f"Waiting for clean RSI pullback on {name}.",
+                "reason": f"Bullish trend, but RSI {rsi:.1f} outside {RSI_LONG_MIN:.0f}-{RSI_LONG_MAX:.0f} zone.",
+                "note": f"Waiting for clean RSI entry zone on {name}.",
             }
-        if not candle_confirms:
+        if price <= open_15m:
             return {
                 **base,
-                "decision": "WAIT (NO BREAKOUT CLOSE)",
+                "decision": "WAIT (BEARISH 15M BAR)",
                 "signal": None,
-                "reason": "Waiting for 15m bullish candle to close above prior candle high.",
-                "note": f"Protecting against premature entry on {name}.",
+                "reason": "1H & 15m Bullish, waiting for green 15m candle close.",
+                "note": f"Avoiding entry on a red pullback bar on {name}.",
             }
 
         swing_low = float(recent_window["low"].min())
-        sl = min(swing_low - (0.5 * atr), price - (1.5 * atr))
+        sl = min(swing_low - (0.4 * atr), price - (1.4 * atr))
         risk = max(price - sl, atr)
-        tp1 = price + (1.5 * risk)
-        tp2 = price + (2.5 * risk)
-        tp3 = price + (3.5 * risk)
-
         return {
             **base,
             "decision": "SIGNAL: BUY (LONG)",
             "signal": "BUY",
             "entry": round(price, decimals),
             "sl": round(sl, decimals),
-            "tp1": round(tp1, decimals),
-            "tp2": round(tp2, decimals),
-            "tp3": round(tp3, decimals),
+            "tp1": round(price + (1.5 * risk), decimals),
+            "tp2": round(price + (2.5 * risk), decimals),
+            "tp3": round(price + (3.5 * risk), decimals),
             "rr": "1:2.5",
-            "reason": f"1H+15m Bullish | Closed Breakout | ADX {adx:.1f} | RSI {rsi:.1f}",
-            "note": f"High-confluence BUY confirmed on closed 15m candle for {name}.",
+            "reason": f"1H+15m Bullish | Green 15m Close | ADX {adx:.1f} | RSI {rsi:.1f}",
+            "note": f"High-confluence BUY confirmed on closed 15m bar for {name}.",
         }
 
     if trend_1h == "Bearish" and trend_15m == "Bearish":
-        candle_confirms = float(bar_15m["close"]) < float(bar_15m["open"]) and float(bar_15m["close"]) < float(prev_15m["low"])
         if not (RSI_SHORT_MIN <= rsi <= RSI_SHORT_MAX):
             return {
                 **base,
                 "decision": "WAIT (RSI FILTER)",
                 "signal": None,
-                "reason": f"Bearish trend, but RSI {rsi:.1f} outside {RSI_SHORT_MIN:.0f}-{RSI_SHORT_MAX:.0f} safe zone.",
-                "note": f"Waiting for clean RSI pullback on {name}.",
+                "reason": f"Bearish trend, but RSI {rsi:.1f} outside {RSI_SHORT_MIN:.0f}-{RSI_SHORT_MAX:.0f} zone.",
+                "note": f"Waiting for clean RSI entry zone on {name}.",
             }
-        if not candle_confirms:
+        if price >= open_15m:
             return {
                 **base,
-                "decision": "WAIT (NO BREAKDOWN CLOSE)",
+                "decision": "WAIT (BULLISH 15M BAR)",
                 "signal": None,
-                "reason": "Waiting for 15m bearish candle to close below prior candle low.",
-                "note": f"Protecting against premature sell entry on {name}.",
+                "reason": "1H & 15m Bearish, waiting for red 15m candle close.",
+                "note": f"Avoiding sell entry on a green bounce bar on {name}.",
             }
 
         swing_high = float(recent_window["high"].max())
-        sl = max(swing_high + (0.5 * atr), price + (1.5 * atr))
+        sl = max(swing_high + (0.4 * atr), price + (1.4 * atr))
         risk = max(sl - price, atr)
-        tp1 = price - (1.5 * risk)
-        tp2 = price - (2.5 * risk)
-        tp3 = price - (3.5 * risk)
-
         return {
             **base,
             "decision": "SIGNAL: SELL (SHORT)",
             "signal": "SELL",
             "entry": round(price, decimals),
             "sl": round(sl, decimals),
-            "tp1": round(tp1, decimals),
-            "tp2": round(tp2, decimals),
-            "tp3": round(tp3, decimals),
+            "tp1": round(price - (1.5 * risk), decimals),
+            "tp2": round(price - (2.5 * risk), decimals),
+            "tp3": round(price - (3.5 * risk), decimals),
             "rr": "1:2.5",
-            "reason": f"1H+15m Bearish | Closed Breakdown | ADX {adx:.1f} | RSI {rsi:.1f}",
-            "note": f"High-confluence SELL confirmed on closed 15m candle for {name}.",
+            "reason": f"1H+15m Bearish | Red 15m Close | ADX {adx:.1f} | RSI {rsi:.1f}",
+            "note": f"High-confluence SELL confirmed on closed 15m bar for {name}.",
         }
 
     return {
@@ -373,7 +348,7 @@ def evaluate_asset(
 
 
 # ==============================================================================
-# TELEGRAM MESSAGING
+# TELEGRAM MESSAGING & ENDPOINTS
 # ==============================================================================
 def send_telegram_message(text: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -415,9 +390,6 @@ def format_telegram_card(res: Dict[str, Any]) -> str:
     )
 
 
-# ==============================================================================
-# SCANNER & ENDPOINTS
-# ==============================================================================
 async def run_market_scan(force_broadcast: bool = False) -> Dict[str, Dict[str, Any]]:
     global LAST_SCAN_UTC, LATEST_RESULTS
     all_candles = await get_all_synthetic_candles()
@@ -438,7 +410,6 @@ async def run_market_scan(force_broadcast: bool = False) -> Dict[str, Dict[str, 
 
     LATEST_RESULTS = updated
     LAST_SCAN_UTC = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    logger.info(f"Deriv Volatility scan completed at {LAST_SCAN_UTC}")
     return updated
 
 
@@ -567,7 +538,7 @@ async def dashboard() -> str:
         <div style="max-width:740px;margin:0 auto;">
             <div style="text-align:center;margin-bottom:20px;">
                 <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">⚡ SignalPro Deriv Volatility Engine</h1>
-                <div style="color:#94a3b8;font-size:13px;">Volatility 75, 100, 25 & 10 Indices (Closed-Candle + EMA200 + ADX + RSI)</div>
+                <div style="color:#94a3b8;font-size:13px;">10 Deriv Volatility Indices (1H + 15m Closed-Candle + ADX + RSI)</div>
             </div>
             <a href="/trigger-broadcast" style="display:block;text-align:center;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;padding:14px;border-radius:10px;margin-bottom:20px;">
                 🚀 Force Check & Broadcast Status
