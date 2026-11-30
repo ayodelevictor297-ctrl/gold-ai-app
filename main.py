@@ -25,24 +25,18 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-# Calibrated High-Trust Parameters (70-80% Confluence Discipline)
+# Calibrated High-Trust Strategy Parameters (4 Core Volatility Indices)
 ADX_MIN = 18.0
 RSI_LONG_MIN, RSI_LONG_MAX = 50.0, 70.0
 RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 50.0
-MIN_ATR_PCT = 0.0004  # 0.04% movement floor
+MIN_ATR_PCT = 0.0004  # 0.04% minimum volatility floor
 SCAN_INTERVAL_SECONDS = 60  # Scan every 60 seconds
 
 ASSETS: List[Dict[str, str]] = [
     {"symbol": "R_75", "name": "Volatility 75 Index", "category": "Synthetic"},
-    {"symbol": "1HZ75V", "name": "Volatility 75 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_100", "name": "Volatility 100 Index", "category": "Synthetic"},
-    {"symbol": "1HZ100V", "name": "Volatility 100 (1s) Index", "category": "Synthetic 1s"},
-    {"symbol": "R_50", "name": "Volatility 50 Index", "category": "Synthetic"},
-    {"symbol": "1HZ50V", "name": "Volatility 50 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_25", "name": "Volatility 25 Index", "category": "Synthetic"},
-    {"symbol": "1HZ25V", "name": "Volatility 25 (1s) Index", "category": "Synthetic 1s"},
     {"symbol": "R_10", "name": "Volatility 10 Index", "category": "Synthetic"},
-    {"symbol": "1HZ10V", "name": "Volatility 10 (1s) Index", "category": "Synthetic 1s"},
 ]
 
 RELAY_CANDLE_CACHE: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
@@ -166,7 +160,7 @@ async def get_all_synthetic_candles() -> Dict[str, Dict[str, List[Dict[str, Any]
 
 
 # ==============================================================================
-# SIGNAL EVALUATION
+# HIGH-TRUST SIGNAL EVALUATION (15M TREND + 1H NON-OPPOSING BIAS)
 # ==============================================================================
 def evaluate_asset(
     asset: Dict[str, str],
@@ -205,7 +199,7 @@ def evaluate_asset(
     df_1h = compute_indicators(df_1h)
     df_15m = compute_indicators(df_15m)
 
-    # Evaluate last completed 15m bar (-2) so signals do not fire on unclosed wicks
+    # Use last completed 15m bar (-2) so unclosed wicks do not trigger fake entries
     bar_1h = df_1h.iloc[-2]
     bar_15m = df_15m.iloc[-2]
 
@@ -257,33 +251,25 @@ def evaluate_asset(
             "note": f"Standing aside on {name} until trend strengthens.",
         }
 
-    if trend_1h == "Neutral" or trend_15m == "Neutral" or trend_1h != trend_15m:
-        return {
-            **base,
-            "decision": "WAIT (NO CONFLUENCE)",
-            "signal": None,
-            "reason": f"1H: {trend_1h}, 15m: {trend_15m}, ADX: {adx:.1f}, RSI: {rsi:.1f}.",
-            "note": f"1H and 15m trends not aligned on {name}.",
-        }
-
     recent_window = df_15m.iloc[-12:-1]
 
-    if trend_1h == "Bullish" and trend_15m == "Bullish":
+    # BUY: 15m Bullish + 1H not Bearish + RSI 50-70 + Closed green 15m bar
+    if trend_15m == "Bullish" and trend_1h != "Bearish":
         if not (RSI_LONG_MIN <= rsi <= RSI_LONG_MAX):
             return {
                 **base,
                 "decision": "WAIT (RSI FILTER)",
                 "signal": None,
-                "reason": f"Bullish trend, but RSI {rsi:.1f} outside {RSI_LONG_MIN:.0f}-{RSI_LONG_MAX:.0f} zone.",
+                "reason": f"15m Bullish, but RSI {rsi:.1f} outside {RSI_LONG_MIN:.0f}-{RSI_LONG_MAX:.0f} zone.",
                 "note": f"Waiting for clean RSI entry zone on {name}.",
             }
         if price <= open_15m:
             return {
                 **base,
-                "decision": "WAIT (BEARISH 15M BAR)",
+                "decision": "WAIT (PULLBACK BAR)",
                 "signal": None,
-                "reason": "1H & 15m Bullish, waiting for green 15m candle close.",
-                "note": f"Avoiding entry on a red pullback bar on {name}.",
+                "reason": "15m Bullish trend active, waiting for green 15m candle close.",
+                "note": f"Waiting for upward momentum confirmation on {name}.",
             }
 
         swing_low = float(recent_window["low"].min())
@@ -299,26 +285,27 @@ def evaluate_asset(
             "tp2": round(price + (2.5 * risk), decimals),
             "tp3": round(price + (3.5 * risk), decimals),
             "rr": "1:2.5",
-            "reason": f"1H+15m Bullish | Green 15m Close | ADX {adx:.1f} | RSI {rsi:.1f}",
-            "note": f"High-confluence BUY confirmed on closed 15m bar for {name}.",
+            "reason": f"15m Bullish (1H {trend_1h}) | Green Close | ADX {adx:.1f} | RSI {rsi:.1f}",
+            "note": f"High-trust BUY confirmed on closed 15m bar for {name}.",
         }
 
-    if trend_1h == "Bearish" and trend_15m == "Bearish":
+    # SELL: 15m Bearish + 1H not Bullish + RSI 30-50 + Closed red 15m bar
+    if trend_15m == "Bearish" and trend_1h != "Bullish":
         if not (RSI_SHORT_MIN <= rsi <= RSI_SHORT_MAX):
             return {
                 **base,
                 "decision": "WAIT (RSI FILTER)",
                 "signal": None,
-                "reason": f"Bearish trend, but RSI {rsi:.1f} outside {RSI_SHORT_MIN:.0f}-{RSI_SHORT_MAX:.0f} zone.",
+                "reason": f"15m Bearish, but RSI {rsi:.1f} outside {RSI_SHORT_MIN:.0f}-{RSI_SHORT_MAX:.0f} zone.",
                 "note": f"Waiting for clean RSI entry zone on {name}.",
             }
         if price >= open_15m:
             return {
                 **base,
-                "decision": "WAIT (BULLISH 15M BAR)",
+                "decision": "WAIT (BOUNCE BAR)",
                 "signal": None,
-                "reason": "1H & 15m Bearish, waiting for red 15m candle close.",
-                "note": f"Avoiding sell entry on a green bounce bar on {name}.",
+                "reason": "15m Bearish trend active, waiting for red 15m candle close.",
+                "note": f"Waiting for downward momentum confirmation on {name}.",
             }
 
         swing_high = float(recent_window["high"].max())
@@ -334,16 +321,16 @@ def evaluate_asset(
             "tp2": round(price - (2.5 * risk), decimals),
             "tp3": round(price - (3.5 * risk), decimals),
             "rr": "1:2.5",
-            "reason": f"1H+15m Bearish | Red 15m Close | ADX {adx:.1f} | RSI {rsi:.1f}",
-            "note": f"High-confluence SELL confirmed on closed 15m bar for {name}.",
+            "reason": f"15m Bearish (1H {trend_1h}) | Red Close | ADX {adx:.1f} | RSI {rsi:.1f}",
+            "note": f"High-trust SELL confirmed on closed 15m bar for {name}.",
         }
 
     return {
         **base,
         "decision": "WAIT (NO CONFLUENCE)",
         "signal": None,
-        "reason": "Conditions not aligned.",
-        "note": f"Standing aside on {name}.",
+        "reason": f"1H: {trend_1h}, 15m: {trend_15m}, ADX: {adx:.1f}, RSI: {rsi:.1f}.",
+        "note": f"15m trend not established yet on {name}.",
     }
 
 
@@ -538,7 +525,7 @@ async def dashboard() -> str:
         <div style="max-width:740px;margin:0 auto;">
             <div style="text-align:center;margin-bottom:20px;">
                 <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">⚡ SignalPro Deriv Volatility Engine</h1>
-                <div style="color:#94a3b8;font-size:13px;">10 Deriv Volatility Indices (1H + 15m Closed-Candle + ADX + RSI)</div>
+                <div style="color:#94a3b8;font-size:13px;">Focused 4-Index Desk: R_75, R_100, R_25 & R_10</div>
             </div>
             <a href="/trigger-broadcast" style="display:block;text-align:center;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;padding:14px;border-radius:10px;margin-bottom:20px;">
                 🚀 Force Check & Broadcast Status
