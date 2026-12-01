@@ -25,12 +25,13 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-# Tuned Institutional High-Conviction Parameters (R_75 & R_25)
+# 75-100 Signal Threshold Configuration (R_75 & R_25)
+SIGNAL_MIN_SCORE = 75         # Any score >= 75 emits a full BUY/SELL signal for manual chart confirmation
 ADX_MIN = 20.0
-RSI_LONG_MIN, RSI_LONG_MAX = 50.0, 70.0
-RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 50.0
-MAX_EMA20_STRETCH_ATR = 1.50  # Pullback-to-value ceiling (anti-chasing)
-MIN_BODY_RATIO = 0.40         # Closed 15m candle body must be >= 40% of total range
+RSI_LONG_MIN, RSI_LONG_MAX = 50.0, 72.0
+RSI_SHORT_MIN, RSI_SHORT_MAX = 28.0, 50.0
+MAX_EMA20_STRETCH_ATR = 1.60
+MIN_BODY_RATIO = 0.35
 MIN_ATR_PCT = 0.0004
 SCAN_INTERVAL_SECONDS = 60
 
@@ -44,7 +45,6 @@ LAST_RELAY_PUSH_UTC: str = "Never"
 LAST_SCAN_UTC: str = "Never"
 LATEST_RESULTS: Dict[str, Dict[str, Any]] = {}
 LAST_ALERTED_BAR: Dict[str, str] = {}
-LAST_WATCH_BAR: Dict[str, str] = {}
 
 
 class DerivIngestPayload(BaseModel):
@@ -185,7 +185,7 @@ async def get_all_synthetic_candles() -> Dict[str, Dict[str, List[Dict[str, Any]
 
 
 # ==============================================================================
-# INSTITUTIONAL 5-FILTER CONFLUENCE ENGINE + TWO-TIER SCORING
+# CONFLUENCE SCORING & 75-100 SIGNAL ENGINE
 # ==============================================================================
 def compute_conviction_score(
     trend_4h: str,
@@ -216,7 +216,7 @@ def compute_conviction_score(
     if strong_candle:
         score += 10
 
-    label = "INSTITUTIONAL A+" if score >= 90 else ("WATCH ZONE (75-89)" if score >= 75 else "LOW / WAIT")
+    label = "A+ SIGNAL (90-100)" if score >= 90 else ("QUALIFIED SIGNAL (75-89)" if score >= SIGNAL_MIN_SCORE else "BELOW 75 (WAIT)")
     return min(score, 100), label
 
 
@@ -238,7 +238,6 @@ def evaluate_asset(
             "category": asset["category"],
             "decision": "WAIT (DATA ERROR)",
             "signal": None,
-            "watch_bias": None,
             "price": "N/A",
             "trend_4h": "N/A",
             "trend_1h": "N/A",
@@ -290,17 +289,16 @@ def evaluate_asset(
     candle_range = max(high_15m - low_15m, 1e-9)
     body_ratio = abs(price - open_15m) / candle_range
 
-    # Pullback-to-value check across last 5 closed bars
     recent_lows = df_15m.iloc[-6:-1]["low"].min()
     recent_highs = df_15m.iloc[-6:-1]["high"].max()
     stretch_atr = abs(price - ema20_15m) / max(atr, 1e-9)
 
-    bull_pullback_ok = (recent_lows <= ema20_15m + (0.75 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
-    bear_pullback_ok = (recent_highs >= ema20_15m - (0.75 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
+    bull_pullback_ok = (recent_lows <= ema20_15m + (0.85 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
+    bear_pullback_ok = (recent_highs >= ema20_15m - (0.85 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
     pullback_ok = bull_pullback_ok if trend_15m == "Bullish" else (bear_pullback_ok if trend_15m == "Bearish" else False)
 
-    bull_candle_ok = (price > open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price > float(prev_15m["high"]))
-    bear_candle_ok = (price < open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price < float(prev_15m["low"]))
+    bull_candle_ok = (price > open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price >= float(prev_15m["low"]))
+    bear_candle_ok = (price < open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price <= float(prev_15m["high"]))
     strong_candle = bull_candle_ok if trend_15m == "Bullish" else (bear_candle_ok if trend_15m == "Bearish" else False)
 
     score, grade = compute_conviction_score(
@@ -309,7 +307,6 @@ def evaluate_asset(
 
     bar_epoch = str(bar_15m.get("epoch", len(df_15m)))
     decimals = 4 if price < 1000 else 2
-    watch_bias = "BUY WATCH" if trend_15m == "Bullish" else ("SELL WATCH" if trend_15m == "Bearish" else None)
 
     base = {
         "symbol": sym,
@@ -323,7 +320,6 @@ def evaluate_asset(
         "rsi": round(rsi, 2),
         "score": score,
         "grade": grade,
-        "watch_bias": watch_bias,
         "entry": None,
         "sl": None,
         "tp1": None,
@@ -342,136 +338,55 @@ def evaluate_asset(
             "note": f"Dead volatility on {name}. Standing aside.",
         }
 
-    if adx < ADX_MIN or not adx_rising:
-        return {
-            **base,
-            "decision": "WAIT (WEAK / FLAT ADX)",
-            "signal": None,
-            "reason": f"ADX {adx:.1f} ({'rising' if adx_rising else 'falling/flat'}) — requires >= {ADX_MIN:.0f} and rising.",
-            "note": f"Trend momentum not accelerating yet on {name}.",
-        }
-
-    if not (trend_4h == trend_1h == trend_15m) or trend_15m == "Neutral":
-        return {
-            **base,
-            "decision": "WAIT (NO 3-TF ALIGNMENT)",
-            "signal": None,
-            "reason": f"4H: {trend_4h} | 1H: {trend_1h} | 15m: {trend_15m} (All 3 must match).",
-            "note": f"Waiting for 4H + 1H + 15m alignment on {name}.",
-        }
+    # Determine directional bias from aligned 1H + 15m (or 4H + 1H + 15m)
+    aligned_bull = (trend_1h == "Bullish" and trend_15m == "Bullish") and (plus_di >= minus_di)
+    aligned_bear = (trend_1h == "Bearish" and trend_15m == "Bearish") and (minus_di >= plus_di)
 
     recent_window = df_15m.iloc[-12:-1]
 
-    # INSTITUTIONAL BUY
-    if trend_15m == "Bullish":
-        if plus_di <= minus_di:
+    # Emit full trade signal whenever score >= 75 on an aligned directional trend
+    if score >= SIGNAL_MIN_SCORE and (aligned_bull or aligned_bear):
+        if aligned_bull:
+            swing_low = float(recent_window["low"].min())
+            sl = min(swing_low - (0.4 * atr), price - (1.4 * atr))
+            risk = max(price - sl, atr)
             return {
                 **base,
-                "decision": "WATCH (DI FILTER)" if score >= 75 else "WAIT (DI FILTER)",
-                "signal": None,
-                "reason": f"+DI ({plus_di:.1f}) not leading -DI ({minus_di:.1f}).",
-                "note": f"Buyers not dominant yet on {name}.",
+                "decision": f"SIGNAL: BUY ({score}/100)",
+                "signal": "BUY",
+                "entry": round(price, decimals),
+                "sl": round(sl, decimals),
+                "tp1": round(price + (1.5 * risk), decimals),
+                "tp2": round(price + (2.5 * risk), decimals),
+                "tp3": round(price + (3.5 * risk), decimals),
+                "rr": "1:2.5",
+                "reason": f"Score {score}/100 | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"Signal dropped at {score}/100 on {name} — watch live chart movement to confirm follow-through before entering.",
             }
-        if not (RSI_LONG_MIN <= rsi <= RSI_LONG_MAX):
+        else:
+            swing_high = float(recent_window["high"].max())
+            sl = max(swing_high + (0.4 * atr), price + (1.4 * atr))
+            risk = max(sl - price, atr)
             return {
                 **base,
-                "decision": "WATCH (RSI ZONE)" if score >= 75 else "WAIT (RSI ZONE)",
-                "signal": None,
-                "reason": f"RSI {rsi:.1f} outside {RSI_LONG_MIN:.0f}-{RSI_LONG_MAX:.0f} sweet spot.",
-                "note": f"Avoiding overbought/weak RSI entry on {name}.",
+                "decision": f"SIGNAL: SELL ({score}/100)",
+                "signal": "SELL",
+                "entry": round(price, decimals),
+                "sl": round(sl, decimals),
+                "tp1": round(price - (1.5 * risk), decimals),
+                "tp2": round(price - (2.5 * risk), decimals),
+                "tp3": round(price - (3.5 * risk), decimals),
+                "rr": "1:2.5",
+                "reason": f"Score {score}/100 | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"Signal dropped at {score}/100 on {name} — watch live chart movement to confirm follow-through before entering.",
             }
-        if not bull_pullback_ok:
-            return {
-                **base,
-                "decision": "WATCH (PULLBACK)" if score >= 75 else "WAIT (OVEREXTENDED)",
-                "signal": None,
-                "reason": f"Price {stretch_atr:.2f}x ATR from EMA20 — waiting for pullback to value.",
-                "note": f"Setup warming up ({score}/100) — waiting for pullback on {name}.",
-            }
-        if not bull_candle_ok:
-            return {
-                **base,
-                "decision": "WATCH (CANDLE TRIGGER)" if score >= 75 else "WAIT (CANDLE TRIGGER)",
-                "signal": None,
-                "reason": f"Body ratio {body_ratio*100:.0f}% or close <= prior high — waiting for strong green close.",
-                "note": f"Setup warming up ({score}/100) — waiting for decisive green 15m close on {name}.",
-            }
-
-        swing_low = float(recent_window["low"].min())
-        sl = min(swing_low - (0.4 * atr), price - (1.4 * atr))
-        risk = max(price - sl, atr)
-        return {
-            **base,
-            "decision": "SIGNAL: BUY (LONG)",
-            "signal": "BUY",
-            "entry": round(price, decimals),
-            "sl": round(sl, decimals),
-            "tp1": round(price + (1.5 * risk), decimals),
-            "tp2": round(price + (2.5 * risk), decimals),
-            "tp3": round(price + (3.5 * risk), decimals),
-            "rr": "1:2.5",
-            "reason": f"4H+1H+15m Bullish | Pullback Reclaim | ADX {adx:.1f}↑ | RSI {rsi:.1f} | Score {score}/100",
-            "note": f"Institutional A+ BUY ({score}/100) confirmed on closed 15m bar for {name}.",
-        }
-
-    # INSTITUTIONAL SELL
-    if trend_15m == "Bearish":
-        if minus_di <= plus_di:
-            return {
-                **base,
-                "decision": "WATCH (DI FILTER)" if score >= 75 else "WAIT (DI FILTER)",
-                "signal": None,
-                "reason": f"-DI ({minus_di:.1f}) not leading +DI ({plus_di:.1f}).",
-                "note": f"Sellers not dominant yet on {name}.",
-            }
-        if not (RSI_SHORT_MIN <= rsi <= RSI_SHORT_MAX):
-            return {
-                **base,
-                "decision": "WATCH (RSI ZONE)" if score >= 75 else "WAIT (RSI ZONE)",
-                "signal": None,
-                "reason": f"RSI {rsi:.1f} outside {RSI_SHORT_MIN:.0f}-{RSI_SHORT_MAX:.0f} sweet spot.",
-                "note": f"Avoiding oversold/weak RSI entry on {name}.",
-            }
-        if not bear_pullback_ok:
-            return {
-                **base,
-                "decision": "WATCH (PULLBACK)" if score >= 75 else "WAIT (OVEREXTENDED)",
-                "signal": None,
-                "reason": f"Price {stretch_atr:.2f}x ATR from EMA20 — waiting for pullback to value.",
-                "note": f"Setup warming up ({score}/100) — waiting for pullback on {name}.",
-            }
-        if not bear_candle_ok:
-            return {
-                **base,
-                "decision": "WATCH (CANDLE TRIGGER)" if score >= 75 else "WAIT (CANDLE TRIGGER)",
-                "signal": None,
-                "reason": f"Body ratio {body_ratio*100:.0f}% or close >= prior low — waiting for strong red close.",
-                "note": f"Setup warming up ({score}/100) — waiting for decisive red 15m close on {name}.",
-            }
-
-        swing_high = float(recent_window["high"].max())
-        sl = max(swing_high + (0.4 * atr), price + (1.4 * atr))
-        risk = max(sl - price, atr)
-        return {
-            **base,
-            "decision": "SIGNAL: SELL (SHORT)",
-            "signal": "SELL",
-            "entry": round(price, decimals),
-            "sl": round(sl, decimals),
-            "tp1": round(price - (1.5 * risk), decimals),
-            "tp2": round(price - (2.5 * risk), decimals),
-            "tp3": round(price - (3.5 * risk), decimals),
-            "rr": "1:2.5",
-            "reason": f"4H+1H+15m Bearish | Pullback Reject | ADX {adx:.1f}↑ | RSI {rsi:.1f} | Score {score}/100",
-            "note": f"Institutional A+ SELL ({score}/100) confirmed on closed 15m bar for {name}.",
-        }
 
     return {
         **base,
-        "decision": "WAIT (NO CONFLUENCE)",
+        "decision": f"WAIT ({score}/100 < 75)",
         "signal": None,
-        "reason": "Conditions not aligned.",
-        "note": f"Standing aside on {name}.",
+        "reason": f"Score {score}/100 is below 75 signal threshold (4H:{trend_4h} | 1H:{trend_1h} | 15m:{trend_15m} | ADX:{adx:.1f}).",
+        "note": f"Score below 75/100 on {name} — waiting for at least 75/100 to issue a trade signal.",
     }
 
 
@@ -491,14 +406,14 @@ def send_telegram_message(text: str) -> None:
         logger.warning(f"Telegram send error: {exc}")
 
 
-def format_telegram_card(res: Dict[str, Any], is_watch_alert: bool = False) -> str:
+def format_telegram_card(res: Dict[str, Any]) -> str:
     if res.get("signal"):
         emoji = "🟢" if res["signal"] == "BUY" else "🔴"
         return (
-            f"🚨 SIGNALPRO INSTITUTIONAL ENTRY (90-100) 🚨\n\n"
+            f"🚨 SIGNALPRO TRADE SIGNAL ({res['score']}/100) 🚨\n\n"
             f"{emoji} {res['decision']}\n"
             f"📌 Asset: {res['name']} ({res['symbol']})\n"
-            f"🏆 Conviction Score: {res['score']}/100 ({res['grade']})\n"
+            f"🏆 Confidence Score: {res['score']}/100 ({res['grade']})\n"
             f"🧭 Trends: 4H {res['trend_4h']} | 1H {res['trend_1h']} | 15m {res['trend_15m']}\n"
             f"📊 ADX: {res['adx']} | RSI: {res['rsi']}\n\n"
             f"🎯 Entry: {res['entry']}\n"
@@ -506,27 +421,16 @@ def format_telegram_card(res: Dict[str, Any], is_watch_alert: bool = False) -> s
             f"✅ TP1 (1.5R — Move SL to BE): {res['tp1']}\n"
             f"✅ TP2 (2.5R): {res['tp2']}\n"
             f"✅ TP3 (3.5R): {res['tp3']}\n\n"
-            f"💬 Quant Note: {res['note']}"
-        )
-    if is_watch_alert:
-        return (
-            f"🟡 SIGNALPRO PRE-ALERT WATCH (75-89) 🟡\n\n"
-            f"📌 Asset: {res['name']} ({res['symbol']})\n"
-            f"🏆 Conviction Score: {res['score']}/100 ({res['grade']})\n"
-            f"👀 Bias: {res['watch_bias']} — Get Chart Ready\n"
-            f"🧭 Trends: 4H {res['trend_4h']} | 1H {res['trend_1h']} | 15m {res['trend_15m']}\n"
-            f"💰 Price: {res['price']} | ADX: {res['adx']} | RSI: {res['rsi']}\n"
-            f"⏳ Waiting For: {res['reason']}\n"
-            f"💬 Quant Note: {res['note']}"
+            f"👀 Trader Check: {res['note']}"
         )
     return (
-        f"⏸️ SIGNALPRO FILTER UPDATE ⏸️\n\n"
+        f"⏸️ SIGNALPRO SCANNER UPDATE ⏸️\n\n"
         f"📌 Asset: {res['name']} ({res['symbol']})\n"
-        f"🏆 Conviction Score: {res['score']}/100 ({res['grade']})\n"
+        f"🏆 Confidence Score: {res['score']}/100 ({res['grade']})\n"
         f"🔹 Decision: {res['decision']}\n"
         f"🧭 Trends: 4H {res['trend_4h']} | 1H {res['trend_1h']} | 15m {res['trend_15m']}\n"
         f"💰 Price: {res['price']} | ADX: {res['adx']} | RSI: {res['rsi']}\n"
-        f"🛑 Why No Signal: {res['reason']}\n"
+        f"🛑 Status Reason: {res['reason']}\n"
         f"💬 Quant Note: {res['note']}"
     )
 
@@ -542,19 +446,10 @@ async def run_market_scan(force_broadcast: bool = False) -> Dict[str, Dict[str, 
         res = evaluate_asset(asset, tf_data.get("1h", []), tf_data.get("15m", []))
         updated[sym] = res
 
-        alert_key = f"{res['signal']}_{res['bar_id']}"
-        watch_key = f"WATCH_{res['watch_bias']}_{res['bar_id']}"
-
+        alert_key = f"{res['signal']}_{res['score']}_{res['bar_id']}"
         if res.get("signal") and LAST_ALERTED_BAR.get(sym) != alert_key:
             LAST_ALERTED_BAR[sym] = alert_key
             send_telegram_message(format_telegram_card(res))
-        elif (
-            not res.get("signal")
-            and res.get("score", 0) >= 75
-            and LAST_WATCH_BAR.get(sym) != watch_key
-        ):
-            LAST_WATCH_BAR[sym] = watch_key
-            send_telegram_message(format_telegram_card(res, is_watch_alert=True))
         elif force_broadcast:
             send_telegram_message(format_telegram_card(res))
 
@@ -637,17 +532,8 @@ async def dashboard() -> str:
                 "note": "Please refresh in a few seconds.",
             },
         )
-        is_watch = (not res.get("signal")) and res.get("score", 0) >= 75
-        badge_bg = (
-            "#14532d"
-            if res["signal"] == "BUY"
-            else ("#7f1d1d" if res["signal"] == "SELL" else ("#713f12" if is_watch else "#1e293b"))
-        )
-        badge_border = (
-            "#22c55e"
-            if res["signal"] == "BUY"
-            else ("#ef4444" if res["signal"] == "SELL" else ("#facc15" if is_watch else "#475569"))
-        )
+        badge_bg = "#14532d" if res["signal"] == "BUY" else ("#7f1d1d" if res["signal"] == "SELL" else "#1e293b")
+        badge_border = "#22c55e" if res["signal"] == "BUY" else ("#ef4444" if res["signal"] == "SELL" else "#475569")
         score_color = "#22c55e" if res["score"] >= 90 else ("#facc15" if res["score"] >= 75 else "#94a3b8")
 
         levels_html = ""
@@ -676,14 +562,14 @@ async def dashboard() -> str:
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin:10px 0 6px 0;">
                 <div style="font-size:32px;font-weight:800;color:#ffffff;">{res['price']}</div>
                 <div style="font-size:14px;font-weight:700;color:{score_color};background:#0f172a;padding:4px 10px;border-radius:6px;border:1px solid #1e293b;">
-                    Conviction: {res['score']}/100 ({res['grade']})
+                    Score: {res['score']}/100 ({res['grade']})
                 </div>
             </div>
             <div style="color:#38bdf8;font-size:13px;margin-bottom:8px;">
                 4H: {res['trend_4h']} | 1H: {res['trend_1h']} | 15m: {res['trend_15m']} | ADX: {res['adx']} | RSI: {res['rsi']}
             </div>
             <div style="color:#facc15;font-size:13px;margin-bottom:10px;">
-                Status: {'🚀 Active Institutional Entry' if res.get('signal') else ('🟡 Pre-Alert Watch Zone' if is_watch else '⏸️ Standing Aside')} (R:R {res['rr']})
+                Status: {'👀 Signal Active — Watch Chart Before Entry' if res.get('signal') else '⏸️ Below 75/100'} (R:R {res['rr']})
             </div>
             {levels_html}
             <div style="background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:10px;color:#cbd5e1;font-size:13px;">
@@ -699,14 +585,14 @@ async def dashboard() -> str:
     <!DOCTYPE html>
     <html>
     <head>
-        <title>SignalPro Deriv Institutional Engine</title>
+        <title>SignalPro Deriv 75-100 Signal Desk</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
     </head>
     <body style="background:#090d16;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;padding:24px;">
         <div style="max-width:740px;margin:0 auto;">
             <div style="text-align:center;margin-bottom:20px;">
-                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">⚡ SignalPro Deriv Institutional Engine</h1>
-                <div style="color:#94a3b8;font-size:13px;">Two-Tier Desk: 🟡 75-89 Pre-Alert Watch • 🚨 90-100 Institutional Entry</div>
+                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">⚡ SignalPro Deriv 75–100 Signal Desk</h1>
+                <div style="color:#94a3b8;font-size:13px;">Fires Signal at 75–100/100 • You Watch Live Movement & Confirm Before Entry</div>
             </div>
             <a href="/trigger-broadcast" style="display:block;text-align:center;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;padding:14px;border-radius:10px;margin-bottom:20px;">
                 🚀 Force Check & Broadcast Status
