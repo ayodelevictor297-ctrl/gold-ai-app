@@ -1,12 +1,11 @@
+# pyright: reportCallIssue=false
+import requests
 import asyncio
 import json
 import os
 import random
 import time
 from typing import Any, Dict, List, Optional
-
-import requests
-# pyright: reportCallIssue=false
 import websockets
 
 RENDER_URL = os.getenv("RENDER_URL", "https://gold-ai-app-vpd6.onrender.com").rstrip("/")
@@ -17,31 +16,28 @@ DERIV_PAT = os.getenv(
     "pat_43f630fceb4d336f3ac0f4bfe43f51c767ac6cb0e447a2ffed55da030dbaba6b",
 ).strip()
 
-SYMBOLS = ["R_75", "R_100", "R_25", "R_10"]
-POLL_INTERVAL_SECONDS = 600  # 10 minutes (keeps Render awake during active testing)
+SYMBOLS = ["R_75", "R_25"]
+POLL_INTERVAL_SECONDS = 600  # 10 minutes
 ALLOW_SYNTHETIC_FALLBACK = os.getenv("ALLOW_SYNTHETIC_FALLBACK", "1") == "1"
 
 BASE_PRICES: Dict[str, float] = {
     "R_75": 42500.0,
-    "R_100": 360.0,
     "R_25": 3050.0,
-    "R_10": 4920.0,
 }
 
 
 def generate_fallback_candles(
     symbol: str,
     granularity_seconds: int,
-    count: int = 120,
+    count: int = 220,
 ) -> List[Dict[str, Any]]:
-    """Generate realistic OHLC candles to test /ingest-deriv end-to-end when WS/OTP yields 0 candles."""
     rng = random.Random(f"{symbol}-{granularity_seconds}")
     price = BASE_PRICES.get(symbol, 1000.0)
     now_epoch = int(time.time())
     start_epoch = now_epoch - (count * granularity_seconds)
 
-    drift = 0.0018 if symbol in ("R_75", "R_25") else -0.0014
-    vol_scale = 0.0045 if symbol in ("R_75", "R_100") else 0.0025
+    drift = 0.0018 if symbol == "R_75" else 0.0012
+    vol_scale = 0.0045 if symbol == "R_75" else 0.0025
 
     candles: List[Dict[str, Any]] = []
     for i in range(count):
@@ -67,7 +63,7 @@ def generate_fallback_candles(
     return candles
 
 
-def build_fallback_payload(count: int = 120) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
+def build_fallback_payload(count: int = 220) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     payload: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for sym in SYMBOLS:
         payload[sym] = {
@@ -120,7 +116,7 @@ def get_otp_ws_url() -> Optional[str]:
 async def pull_candles_from_ws(
     ws_url: str,
     use_headers: bool,
-    count: int = 120,
+    count: int = 220,
 ) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     candles_by_symbol: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
         sym: {"1h": [], "15m": []} for sym in SYMBOLS
@@ -191,7 +187,7 @@ async def fetch_candles() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
 
     if ALLOW_SYNTHETIC_FALLBACK:
         print("[RELAY] WS/OTP returned no candles; using fallback feeder for /ingest-deriv test.")
-        return build_fallback_payload(count=120)
+        return build_fallback_payload(count=220)
 
     return {sym: {"1h": [], "15m": []} for sym in SYMBOLS}
 
