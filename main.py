@@ -16,7 +16,7 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("deriv-volatility-engine")
 
-app = FastAPI(title="SignalPro AI Sniper Engine")
+app = FastAPI(title="SignalPro AI Multi-TF Sniper Engine")
 
 # ==============================================================================
 # CONFIGURATION & CREDENTIALS
@@ -25,18 +25,26 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-# AI Sniper Parameters (R_75 & R_25)
+# Multi-Timeframe Sniper Parameters (1D, 4H, 1H, 30m, 15m, 5m, 1m)
 SIGNAL_MIN_SCORE = 75
 ADX_MIN = 20.0
-RSI_LONG_MIN, RSI_LONG_MAX = 50.0, 72.0
-RSI_SHORT_MIN, RSI_SHORT_MAX = 28.0, 50.0
+RSI_LONG_MIN, RSI_LONG_MAX = 48.0, 72.0
+RSI_SHORT_MIN, RSI_SHORT_MAX = 28.0, 52.0
 MAX_EMA20_STRETCH_ATR = 1.60
 MIN_BODY_RATIO = 0.35
 MIN_ATR_PCT = 0.0004
-TIGHT_SL_LOOKBACK = 4         # Tight micro-structure window (last 4 closed bars)
-TIGHT_SL_ATR_BUFFER = 0.35    # Tight synthetic spike cushion beyond micro swing
-SNIPER_PULLBACK_WEIGHT = 0.45 # Blends live price toward EMA20 value pocket for sniper entry
+TIGHT_SL_LOOKBACK = 4
+TIGHT_SL_ATR_BUFFER = 0.35
+SNIPER_PULLBACK_WEIGHT = 0.45
 SCAN_INTERVAL_SECONDS = 60
+
+TIMEFRAMES: List[Tuple[str, int]] = [
+    ("1h", 3600),
+    ("30m", 1800),
+    ("15m", 900),
+    ("5m", 300),
+    ("1m", 60),
+]
 
 ASSETS: List[Dict[str, str]] = [
     {"symbol": "R_75", "name": "Volatility 75 Index", "category": "Core High-Momentum"},
@@ -56,7 +64,7 @@ class DerivIngestPayload(BaseModel):
 
 
 # ==============================================================================
-# TECHNICAL INDICATORS
+# TECHNICAL INDICATORS & MULTI-TIMEFRAME AGGREGATION
 # ==============================================================================
 def candles_to_df(raw_candles: List[Dict[str, Any]]) -> pd.DataFrame:
     if not raw_candles:
@@ -125,26 +133,39 @@ def classify_trend(row: pd.Series, use_ema200: bool = False) -> str:
     return "Neutral"
 
 
-def derive_4h_from_1h(df_1h: pd.DataFrame) -> pd.DataFrame:
-    if len(df_1h) < 80:
+def aggregate_candles(df: pd.DataFrame, factor: int, min_bars: int = 25) -> pd.DataFrame:
+    if len(df) < min_bars or factor <= 1:
         return pd.DataFrame()
-    trimmed = df_1h.iloc[-(len(df_1h) // 4) * 4 :].reset_index(drop=True)
-    groups = trimmed.index // 4
-    df_4h = trimmed.groupby(groups).agg(
-        open=("open", "first"),
-        high=("high", "max"),
-        low=("low", "min"),
-        close=("close", "last"),
+    trimmed = df.iloc[-(len(df) // factor) * factor :].reset_index(drop=True)
+    if len(trimmed) < factor * 5:
+        return pd.DataFrame()
+    groups = trimmed.index // factor
+    return (
+        trimmed.groupby(groups)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+        )
+        .reset_index(drop=True)
     )
-    return df_4h.reset_index(drop=True)
+
+
+def latest_tf_trend(df: pd.DataFrame, use_ema200: bool = False) -> str:
+    if df.empty or len(df) < 25:
+        return "N/A"
+    ind = compute_indicators(df)
+    idx = -2 if len(ind) >= 3 else -1
+    return classify_trend(ind.iloc[idx], use_ema200=use_ema200)
 
 
 # ==============================================================================
-# DERIV DIRECT + RELAY CACHE LOADER
+# DERIV DIRECT + RELAY CACHE LOADER (1H, 30M, 15M, 5M, 1M)
 # ==============================================================================
 async def fetch_deriv_direct(count: int = 240) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     result: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
-        a["symbol"]: {"1h": [], "15m": []} for a in ASSETS
+        a["symbol"]: {tf: [] for tf, _ in TIMEFRAMES} for a in ASSETS
     }
     ws_url = "wss://api.derivws.com/trading/v1/options/ws/public"
     req_id = 1
@@ -152,7 +173,7 @@ async def fetch_deriv_direct(count: int = 240) -> Dict[str, Dict[str, List[Dict[
         async with websockets.connect(ws_url, open_timeout=10, close_timeout=5) as ws:
             for asset in ASSETS:
                 sym = asset["symbol"]
-                for tf_label, granularity in [("1h", 3600), ("15m", 900)]:
+                for tf_label, granularity in TIMEFRAMES:
                     payload = {
                         "ticks_history": sym,
                         "adjust_start_time": 1,
@@ -167,7 +188,7 @@ async def fetch_deriv_direct(count: int = 240) -> Dict[str, Dict[str, List[Dict[
                     raw = await asyncio.wait_for(ws.recv(), timeout=10)
                     data = json.loads(raw)
                     result[sym][tf_label] = data.get("candles", [])
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.06)
     except Exception as exc:
         logger.warning(f"Direct Deriv WS unavailable ({type(exc).__name__}); using relay cache.")
     return result
@@ -178,55 +199,85 @@ async def get_all_synthetic_candles() -> Dict[str, Dict[str, List[Dict[str, Any]
     combined: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for asset in ASSETS:
         sym = asset["symbol"]
-        d_1h = direct.get(sym, {}).get("1h", [])
-        d_15m = direct.get(sym, {}).get("15m", [])
-        if len(d_1h) >= 80 and len(d_15m) >= 60:
-            combined[sym] = {"1h": d_1h, "15m": d_15m}
-        else:
-            combined[sym] = RELAY_CANDLE_CACHE.get(sym, {"1h": [], "15m": []})
+        cached_sym = RELAY_CANDLE_CACHE.get(sym, {})
+        combined[sym] = {}
+        for tf_label, _ in TIMEFRAMES:
+            d_tf = direct.get(sym, {}).get(tf_label, [])
+            c_tf = cached_sym.get(tf_label, [])
+            combined[sym][tf_label] = d_tf if len(d_tf) >= 25 else c_tf
     return combined
 
 
 # ==============================================================================
-# AI SNIPER CONFLUENCE & TIGHT-SL ENGINE
+# MULTI-TIMEFRAME SNIPER SCORING + REVERSAL GUARD
 # ==============================================================================
-def compute_conviction_score(
-    trend_4h: str,
-    trend_1h: str,
-    trend_15m: str,
+def is_bullish_reversal_candle(df: pd.DataFrame) -> bool:
+    if len(df) < 3:
+        return False
+    bar = df.iloc[-2]
+    prev = df.iloc[-3]
+    rng = max(float(bar["high"]) - float(bar["low"]), 1e-9)
+    body = float(bar["close"]) - float(bar["open"])
+    body_ratio = body / rng
+    return body > 0 and body_ratio >= 0.50 and float(bar["close"]) > float(prev["high"])
+
+
+def is_bearish_reversal_candle(df: pd.DataFrame) -> bool:
+    if len(df) < 3:
+        return False
+    bar = df.iloc[-2]
+    prev = df.iloc[-3]
+    rng = max(float(bar["high"]) - float(bar["low"]), 1e-9)
+    body = float(bar["open"]) - float(bar["close"])
+    body_ratio = body / rng
+    return body > 0 and body_ratio >= 0.50 and float(bar["close"]) < float(prev["low"])
+
+
+def compute_mtf_conviction_score(
+    trends: Dict[str, str],
+    bias: str,
     adx: float,
     adx_rising: bool,
     rsi: float,
     pullback_ok: bool,
     strong_candle: bool,
-) -> Tuple[int, str]:
+) -> Tuple[int, str, int]:
+    """Score alignment across 1D, 4H, 1H, 30m, 15m, 5m, 1m plus momentum & structure."""
+    if bias not in ("Bullish", "Bearish"):
+        return 0, "NO BIAS", 0
+
+    tf_order = ["1d", "4h", "1h", "30m", "15m", "5m", "1m"]
+    aligned_count = sum(1 for tf in tf_order if trends.get(tf) == bias)
+
     score = 0
-    if trend_4h in ("Bullish", "Bearish") and trend_4h == trend_1h == trend_15m:
-        score += 35
-    elif trend_1h in ("Bullish", "Bearish") and trend_1h == trend_15m:
-        score += 20
+    # Up to 40 pts for multi-timeframe trend harmony across 1D -> 1m
+    score += int(round((aligned_count / len(tf_order)) * 40))
 
     if adx >= ADX_MIN:
         score += 15
     if adx_rising:
         score += 10
-    if (trend_15m == "Bullish" and RSI_LONG_MIN <= rsi <= RSI_LONG_MAX) or (
-        trend_15m == "Bearish" and RSI_SHORT_MIN <= rsi <= RSI_SHORT_MAX
+    if (bias == "Bullish" and RSI_LONG_MIN <= rsi <= RSI_LONG_MAX) or (
+        bias == "Bearish" and RSI_SHORT_MIN <= rsi <= RSI_SHORT_MAX
     ):
         score += 15
     if pullback_ok:
-        score += 15
+        score += 10
     if strong_candle:
         score += 10
 
-    label = "SNIPER A+ (90-100)" if score >= 90 else ("SNIPER SIGNAL (75-89)" if score >= SIGNAL_MIN_SCORE else "BELOW 75 (WAIT)")
-    return min(score, 100), label
+    final_score = min(score, 100)
+    label = (
+        "SNIPER A+ (90-100)"
+        if final_score >= 90
+        else ("SNIPER SIGNAL (75-89)" if final_score >= SIGNAL_MIN_SCORE else "BELOW 75 (WAIT)")
+    )
+    return final_score, label, aligned_count
 
 
 def compute_sniper_buy_levels(
     price: float, ema20: float, atr: float, micro_window: pd.DataFrame, decimals: int
 ) -> Tuple[float, float, float, float, float]:
-    """Compute a pullback-refined sniper entry and tight micro-structure stop loss."""
     value_pocket = min(price, ema20 + (0.25 * atr))
     sniper_entry = (price * (1.0 - SNIPER_PULLBACK_WEIGHT)) + (value_pocket * SNIPER_PULLBACK_WEIGHT)
     sniper_entry = min(sniper_entry, price)
@@ -237,22 +288,18 @@ def compute_sniper_buy_levels(
         tight_sl = sniper_entry - (0.75 * atr)
 
     risk = max(sniper_entry - tight_sl, 0.25 * atr)
-    tp1 = sniper_entry + (1.5 * risk)
-    tp2 = sniper_entry + (2.5 * risk)
-    tp3 = sniper_entry + (3.5 * risk)
     return (
         round(sniper_entry, decimals),
         round(tight_sl, decimals),
-        round(tp1, decimals),
-        round(tp2, decimals),
-        round(tp3, decimals),
+        round(sniper_entry + (1.5 * risk), decimals),
+        round(sniper_entry + (2.5 * risk), decimals),
+        round(sniper_entry + (3.5 * risk), decimals),
     )
 
 
 def compute_sniper_sell_levels(
     price: float, ema20: float, atr: float, micro_window: pd.DataFrame, decimals: int
 ) -> Tuple[float, float, float, float, float]:
-    """Compute a pullback-refined sniper entry and tight micro-structure stop loss."""
     value_pocket = max(price, ema20 - (0.25 * atr))
     sniper_entry = (price * (1.0 - SNIPER_PULLBACK_WEIGHT)) + (value_pocket * SNIPER_PULLBACK_WEIGHT)
     sniper_entry = max(sniper_entry, price)
@@ -263,30 +310,29 @@ def compute_sniper_sell_levels(
         tight_sl = sniper_entry + (0.75 * atr)
 
     risk = max(tight_sl - sniper_entry, 0.25 * atr)
-    tp1 = sniper_entry - (1.5 * risk)
-    tp2 = sniper_entry - (2.5 * risk)
-    tp3 = sniper_entry - (3.5 * risk)
     return (
         round(sniper_entry, decimals),
         round(tight_sl, decimals),
-        round(tp1, decimals),
-        round(tp2, decimals),
-        round(tp3, decimals),
+        round(sniper_entry - (1.5 * risk), decimals),
+        round(sniper_entry - (2.5 * risk), decimals),
+        round(sniper_entry - (3.5 * risk), decimals),
     )
 
 
 def evaluate_asset(
     asset: Dict[str, str],
-    candles_1h: List[Dict[str, Any]],
-    candles_15m: List[Dict[str, Any]],
+    tf_candles: Dict[str, List[Dict[str, Any]]],
 ) -> Dict[str, Any]:
     sym = asset["symbol"]
     name = asset["name"]
 
-    df_1h = candles_to_df(candles_1h)
-    df_15m = candles_to_df(candles_15m)
+    df_1h = candles_to_df(tf_candles.get("1h", []))
+    df_30m = candles_to_df(tf_candles.get("30m", []))
+    df_15m = candles_to_df(tf_candles.get("15m", []))
+    df_5m = candles_to_df(tf_candles.get("5m", []))
+    df_1m = candles_to_df(tf_candles.get("1m", []))
 
-    if len(df_1h) < 80 or len(df_15m) < 60:
+    if len(df_1h) < 60 or len(df_15m) < 60:
         return {
             "symbol": sym,
             "name": name,
@@ -294,9 +340,7 @@ def evaluate_asset(
             "decision": "WAIT (DATA ERROR)",
             "signal": None,
             "price": "N/A",
-            "trend_4h": "N/A",
-            "trend_1h": "N/A",
-            "trend_15m": "N/A",
+            "tf_summary": "1D:N/A | 4H:N/A | 1H:N/A | 30m:N/A | 15m:N/A | 5m:N/A | 1m:N/A",
             "adx": 0.0,
             "rsi": 0.0,
             "score": 0,
@@ -308,19 +352,26 @@ def evaluate_asset(
             "tp3": None,
             "rr": "1:0.0",
             "reason": "Awaiting Deriv candle feed (run deriv_relay.py).",
-            "note": f"Awaiting clean data feed for {name}.",
+            "note": f"Awaiting clean multi-timeframe data feed for {name}.",
             "bar_id": "",
         }
 
-    df_4h = derive_4h_from_1h(df_1h)
-    df_4h = compute_indicators(df_4h)
-    df_1h = compute_indicators(df_1h)
-    df_15m = compute_indicators(df_15m)
+    df_4h = aggregate_candles(df_1h, factor=4, min_bars=40)
+    df_1d = aggregate_candles(df_1h, factor=24, min_bars=60)
 
-    bar_4h = df_4h.iloc[-2]
-    bar_1h = df_1h.iloc[-2]
-    bar_15m = df_15m.iloc[-2]
-    prev_15m = df_15m.iloc[-3]
+    trends: Dict[str, str] = {
+        "1d": latest_tf_trend(df_1d, use_ema200=False),
+        "4h": latest_tf_trend(df_4h, use_ema200=False),
+        "1h": latest_tf_trend(df_1h, use_ema200=len(df_1h) >= 200),
+        "30m": latest_tf_trend(df_30m, use_ema200=False),
+        "15m": latest_tf_trend(df_15m, use_ema200=False),
+        "5m": latest_tf_trend(df_5m, use_ema200=False),
+        "1m": latest_tf_trend(df_1m, use_ema200=False),
+    }
+
+    df_15m_ind = compute_indicators(df_15m)
+    bar_15m = df_15m_ind.iloc[-2]
+    prev_15m = df_15m_ind.iloc[-3]
 
     price = float(bar_15m["close"])
     open_15m = float(bar_15m["open"])
@@ -337,40 +388,56 @@ def evaluate_asset(
     atr = float(bar_15m["atr"])
     atr_pct = (atr / price) if price > 0 else 0.0
 
-    trend_4h = classify_trend(bar_4h, use_ema200=False)
-    trend_1h = classify_trend(bar_1h, use_ema200=len(df_1h) >= 200)
-    trend_15m = classify_trend(bar_15m, use_ema200=False)
+    # Primary bias requires higher/mid structure agreement
+    htf_mtf_bull = (trends["4h"] == "Bullish" and trends["1h"] == "Bullish" and trends["15m"] == "Bullish") and (
+        plus_di >= minus_di
+    )
+    htf_mtf_bear = (trends["4h"] == "Bearish" and trends["1h"] == "Bearish" and trends["15m"] == "Bearish") and (
+        minus_di >= plus_di
+    )
+    bias = "Bullish" if htf_mtf_bull else ("Bearish" if htf_mtf_bear else "Neutral")
 
     candle_range = max(high_15m - low_15m, 1e-9)
     body_ratio = abs(price - open_15m) / candle_range
 
-    recent_lows = df_15m.iloc[-6:-1]["low"].min()
-    recent_highs = df_15m.iloc[-6:-1]["high"].max()
+    recent_lows = df_15m_ind.iloc[-6:-1]["low"].min()
+    recent_highs = df_15m_ind.iloc[-6:-1]["high"].max()
     stretch_atr = abs(price - ema20_15m) / max(atr, 1e-9)
 
     bull_pullback_ok = (recent_lows <= ema20_15m + (0.85 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
     bear_pullback_ok = (recent_highs >= ema20_15m - (0.85 * atr)) and (stretch_atr <= MAX_EMA20_STRETCH_ATR)
-    pullback_ok = bull_pullback_ok if trend_15m == "Bullish" else (bear_pullback_ok if trend_15m == "Bearish" else False)
+    pullback_ok = bull_pullback_ok if bias == "Bullish" else (bear_pullback_ok if bias == "Bearish" else False)
 
     bull_candle_ok = (price > open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price >= float(prev_15m["low"]))
     bear_candle_ok = (price < open_15m) and (body_ratio >= MIN_BODY_RATIO) and (price <= float(prev_15m["high"]))
-    strong_candle = bull_candle_ok if trend_15m == "Bullish" else (bear_candle_ok if trend_15m == "Bearish" else False)
+    strong_candle = bull_candle_ok if bias == "Bullish" else (bear_candle_ok if bias == "Bearish" else False)
 
-    score, grade = compute_conviction_score(
-        trend_4h, trend_1h, trend_15m, adx, adx_rising, rsi, pullback_ok, strong_candle
+    score, grade, aligned_count = compute_mtf_conviction_score(
+        trends, bias, adx, adx_rising, rsi, pullback_ok, strong_candle
     )
+
+    # Anti-reversal candle guard across 15m and 5m
+    bull_reversal_blocked = bias == "Bearish" and (
+        is_bullish_reversal_candle(df_15m) or is_bullish_reversal_candle(df_5m)
+    )
+    bear_reversal_blocked = bias == "Bullish" and (
+        is_bearish_reversal_candle(df_15m) or is_bearish_reversal_candle(df_5m)
+    )
+    reversal_blocked = bull_reversal_blocked or bear_reversal_blocked
 
     bar_epoch = str(bar_15m.get("epoch", len(df_15m)))
     decimals = 4 if price < 1000 else 2
+    tf_summary = (
+        f"1D:{trends['1d']} | 4H:{trends['4h']} | 1H:{trends['1h']} | "
+        f"30m:{trends['30m']} | 15m:{trends['15m']} | 5m:{trends['5m']} | 1m:{trends['1m']}"
+    )
 
     base = {
         "symbol": sym,
         "name": name,
         "category": asset["category"],
         "price": f"{price:,.4f}" if price < 1000 else f"{price:,.2f}",
-        "trend_4h": trend_4h,
-        "trend_1h": trend_1h,
-        "trend_15m": trend_15m,
+        "tf_summary": tf_summary,
         "adx": round(adx, 1),
         "rsi": round(rsi, 2),
         "score": score,
@@ -394,12 +461,20 @@ def evaluate_asset(
             "note": f"Dead volatility on {name}. Standing aside.",
         }
 
-    aligned_bull = (trend_1h == "Bullish" and trend_15m == "Bullish") and (plus_di >= minus_di)
-    aligned_bear = (trend_1h == "Bearish" and trend_15m == "Bearish") and (minus_di >= plus_di)
-    micro_window = df_15m.iloc[-(TIGHT_SL_LOOKBACK + 1) : -1]
+    if reversal_blocked:
+        return {
+            **base,
+            "decision": "WAIT (REVERSAL GUARD)",
+            "signal": None,
+            "rr": "1:0.0",
+            "reason": f"Blocked {'SELL' if bull_reversal_blocked else 'BUY'} — strong opposite reversal candle detected on 15m/5m.",
+            "note": f"Reversal guard stopped a counter-impulse signal on {name}.",
+        }
 
-    if score >= SIGNAL_MIN_SCORE and (aligned_bull or aligned_bear):
-        if aligned_bull:
+    micro_window = df_15m_ind.iloc[-(TIGHT_SL_LOOKBACK + 1) : -1]
+
+    if score >= SIGNAL_MIN_SCORE and bias in ("Bullish", "Bearish"):
+        if bias == "Bullish":
             entry_px, sl_px, tp1_px, tp2_px, tp3_px = compute_sniper_buy_levels(
                 price, ema20_15m, atr, micro_window, decimals
             )
@@ -412,8 +487,8 @@ def evaluate_asset(
                 "tp1": tp1_px,
                 "tp2": tp2_px,
                 "tp3": tp3_px,
-                "reason": f"Sniper {score}/100 | Tight {TIGHT_SL_LOOKBACK}-bar SL | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f}",
-                "note": f"AI Sniper BUY ({score}/100) with tight SL on {name} — watch live price action and confirm direction before entering.",
+                "reason": f"Score {score}/100 ({aligned_count}/7 TFs Bullish) | Tight {TIGHT_SL_LOOKBACK}-bar SL | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"Multi-TF Sniper BUY ({score}/100) on {name} — watch live chart movement to confirm direction before entering.",
             }
         else:
             entry_px, sl_px, tp1_px, tp2_px, tp3_px = compute_sniper_sell_levels(
@@ -428,8 +503,8 @@ def evaluate_asset(
                 "tp1": tp1_px,
                 "tp2": tp2_px,
                 "tp3": tp3_px,
-                "reason": f"Sniper {score}/100 | Tight {TIGHT_SL_LOOKBACK}-bar SL | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f}",
-                "note": f"AI Sniper SELL ({score}/100) with tight SL on {name} — watch live price action and confirm direction before entering.",
+                "reason": f"Score {score}/100 ({aligned_count}/7 TFs Bearish) | Tight {TIGHT_SL_LOOKBACK}-bar SL | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"Multi-TF Sniper SELL ({score}/100) on {name} — watch live chart movement to confirm direction before entering.",
             }
 
     return {
@@ -437,8 +512,8 @@ def evaluate_asset(
         "decision": f"WAIT ({score}/100 < 75)",
         "signal": None,
         "rr": "1:0.0",
-        "reason": f"Score {score}/100 is below 75 sniper threshold (4H:{trend_4h} | 1H:{trend_1h} | 15m:{trend_15m} | ADX:{adx:.1f}).",
-        "note": f"Score below 75/100 on {name} — waiting for at least 75/100 to drop a sniper signal.",
+        "reason": f"Score {score}/100 ({aligned_count}/7 TFs aligned) | Bias: {bias} | ADX: {adx:.1f}",
+        "note": f"Waiting for at least 75/100 multi-TF sniper alignment on {name}.",
     }
 
 
@@ -462,11 +537,11 @@ def format_telegram_card(res: Dict[str, Any]) -> str:
     if res.get("signal"):
         emoji = "🟢" if res["signal"] == "BUY" else "🔴"
         return (
-            f"🎯 SIGNALPRO AI SNIPER SIGNAL ({res['score']}/100) 🎯\n\n"
+            f"🎯 SIGNALPRO MULTI-TF SNIPER ({res['score']}/100) 🎯\n\n"
             f"{emoji} {res['decision']}\n"
             f"📌 Asset: {res['name']} ({res['symbol']})\n"
             f"🏆 Sniper Score: {res['score']}/100 ({res['grade']})\n"
-            f"🧭 Trends: 4H {res['trend_4h']} | 1H {res['trend_1h']} | 15m {res['trend_15m']}\n"
+            f"🧭 MTF Stack: {res['tf_summary']}\n"
             f"📊 ADX: {res['adx']} | RSI: {res['rsi']}\n\n"
             f"🎯 Sniper Entry: {res['entry']}\n"
             f"🛑 Tight Stop Loss: {res['sl']}\n"
@@ -476,11 +551,11 @@ def format_telegram_card(res: Dict[str, Any]) -> str:
             f"👀 Trader Check: {res['note']}"
         )
     return (
-        f"⏸️ SIGNALPRO AI SCANNER UPDATE ⏸️\n\n"
+        f"⏸️ SIGNALPRO MULTI-TF SCANNER UPDATE ⏸️\n\n"
         f"📌 Asset: {res['name']} ({res['symbol']})\n"
         f"🏆 Sniper Score: {res['score']}/100 ({res['grade']})\n"
         f"🔹 Decision: {res['decision']}\n"
-        f"🧭 Trends: 4H {res['trend_4h']} | 1H {res['trend_1h']} | 15m {res['trend_15m']}\n"
+        f"🧭 MTF Stack: {res['tf_summary']}\n"
         f"💰 Price: {res['price']} | ADX: {res['adx']} | RSI: {res['rsi']}\n"
         f"🛑 Status Reason: {res['reason']}\n"
         f"💬 Quant Note: {res['note']}"
@@ -494,8 +569,8 @@ async def run_market_scan(force_broadcast: bool = False) -> Dict[str, Dict[str, 
 
     for asset in ASSETS:
         sym = asset["symbol"]
-        tf_data = all_candles.get(sym, {"1h": [], "15m": []})
-        res = evaluate_asset(asset, tf_data.get("1h", []), tf_data.get("15m", []))
+        tf_data = all_candles.get(sym, {})
+        res = evaluate_asset(asset, tf_data)
         updated[sym] = res
 
         alert_key = f"{res['signal']}_{res['score']}_{res['entry']}_{res['bar_id']}"
@@ -536,10 +611,9 @@ async def ingest_deriv(
 
     cached_syms: List[str] = []
     for sym, tf_map in payload.candles_by_symbol.items():
-        if tf_map.get("1h") or tf_map.get("15m"):
+        if any(tf_map.get(tf) for tf, _ in TIMEFRAMES):
             RELAY_CANDLE_CACHE[sym] = {
-                "1h": tf_map.get("1h", []),
-                "15m": tf_map.get("15m", []),
+                tf: tf_map.get(tf, []) for tf, _ in TIMEFRAMES
             }
             cached_syms.append(sym)
 
@@ -572,9 +646,7 @@ async def dashboard() -> str:
                 "decision": "WAIT (LOADING)",
                 "signal": None,
                 "price": "N/A",
-                "trend_4h": "N/A",
-                "trend_1h": "N/A",
-                "trend_15m": "N/A",
+                "tf_summary": "1D:N/A | 4H:N/A | 1H:N/A | 30m:N/A | 15m:N/A | 5m:N/A | 1m:N/A",
                 "adx": 0.0,
                 "rsi": 0.0,
                 "score": 0,
@@ -617,11 +689,11 @@ async def dashboard() -> str:
                     Score: {res['score']}/100 ({res['grade']})
                 </div>
             </div>
-            <div style="color:#38bdf8;font-size:13px;margin-bottom:8px;">
-                4H: {res['trend_4h']} | 1H: {res['trend_1h']} | 15m: {res['trend_15m']} | ADX: {res['adx']} | RSI: {res['rsi']}
+            <div style="color:#38bdf8;font-size:12px;margin-bottom:8px;">
+                {res['tf_summary']} | ADX: {res['adx']} | RSI: {res['rsi']}
             </div>
             <div style="color:#facc15;font-size:13px;margin-bottom:10px;">
-                Status: {'🎯 Sniper Signal Active — Watch Chart Before Entry' if res.get('signal') else '⏸️ Below 75/100'} (R:R {res['rr']})
+                Status: {'🎯 Sniper Signal Active — Watch Chart Before Entry' if res.get('signal') else '⏸️ Below 75 / Guard Active'} (R:R {res['rr']})
             </div>
             {levels_html}
             <div style="background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:10px;color:#cbd5e1;font-size:13px;">
@@ -637,14 +709,14 @@ async def dashboard() -> str:
     <!DOCTYPE html>
     <html>
     <head>
-        <title>SignalPro AI Sniper Desk</title>
+        <title>SignalPro Multi-TF AI Sniper Desk</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
     </head>
     <body style="background:#090d16;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;padding:24px;">
         <div style="max-width:740px;margin:0 auto;">
             <div style="text-align:center;margin-bottom:20px;">
-                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">🎯 SignalPro AI Sniper Desk</h1>
-                <div style="color:#94a3b8;font-size:13px;">Autonomous 75–100 Sniper Engine • Pullback Entry • Tight Micro-SL • You Confirm Live Flow</div>
+                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">🎯 SignalPro Multi-TF AI Sniper Desk</h1>
+                <div style="color:#94a3b8;font-size:13px;">1D • 4H • 1H • 30m • 15m • 5m • 1m Confluence + Reversal Guard + Tight SL</div>
             </div>
             <a href="/trigger-broadcast" style="display:block;text-align:center;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;padding:14px;border-radius:10px;margin-bottom:20px;">
                 🚀 Force Check & Broadcast Status
