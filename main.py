@@ -16,7 +16,7 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("deriv-r25-engine")
 
-app = FastAPI(title="SignalPro R_25 Sniper Desk")
+app = FastAPI(title="SignalPro R_25 4H/1H/15m Sniper Desk")
 
 # ==============================================================================
 # CONFIGURATION & CREDENTIALS
@@ -25,16 +25,16 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
 
-# Clean Single-Asset Configuration: Volatility 25 Index (R_25) Only
+# Single Asset Focus: Volatility 25 Index (R_25) Only
 ASSETS: List[Dict[str, str]] = [
     {"symbol": "R_25", "name": "Volatility 25 Index", "category": "Focused Steady-Trend"},
 ]
 
-SIGNAL_MIN_SCORE = 70
+SIGNAL_MIN_SCORE = 75
 ADX_MIN = 18.0
-RSI_LONG_MIN, RSI_LONG_MAX = 48.0, 70.0
-RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 52.0
-MAX_EMA20_STRETCH_ATR = 1.50
+RSI_LONG_MIN, RSI_LONG_MAX = 45.0, 70.0
+RSI_SHORT_MIN, RSI_SHORT_MAX = 30.0, 55.0
+MAX_EMA20_STRETCH_ATR = 1.40
 MIN_BODY_RATIO = 0.35
 MIN_ATR_PCT = 0.0002
 
@@ -50,6 +50,7 @@ LAST_RELAY_PUSH_UTC: str = "Never"
 LAST_SCAN_UTC: str = "Never"
 LATEST_RESULTS: Dict[str, Dict[str, Any]] = {}
 LAST_ALERTED_BAR: Dict[str, str] = {}
+LAST_SIGNAL_SIDE: Dict[str, str] = {}
 
 
 class DerivIngestPayload(BaseModel):
@@ -145,7 +146,7 @@ def derive_4h_from_1h(df_1h: pd.DataFrame) -> pd.DataFrame:
 
 
 # ==============================================================================
-# DERIV DIRECT + RELAY CACHE LOADER
+# DERIV DIRECT + RELAY CACHE LOADER (1H + 15M -> DERIVES 4H)
 # ==============================================================================
 async def fetch_deriv_direct(count: int = 240) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     result: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
@@ -193,7 +194,7 @@ async def get_all_synthetic_candles() -> Dict[str, Dict[str, List[Dict[str, Any]
 
 
 # ==============================================================================
-# PLAIN 4H + 1H + 15M CONFLUENCE, REVERSAL GUARD & TIGHT SNIPER LEVELS
+# 4H + 1H + 15M CONFLUENCE, REVERSAL GUARD & TIGHT SNIPER LEVELS
 # ==============================================================================
 def is_bullish_reversal_candle(df: pd.DataFrame) -> bool:
     if len(df) < 3:
@@ -202,7 +203,7 @@ def is_bullish_reversal_candle(df: pd.DataFrame) -> bool:
     prev = df.iloc[-3]
     rng = max(float(bar["high"]) - float(bar["low"]), 1e-9)
     body = float(bar["close"]) - float(bar["open"])
-    return body > 0 and (body / rng) >= 0.55 and float(bar["close"]) > float(prev["high"])
+    return body > 0 and (body / rng) >= 0.50 and float(bar["close"]) > float(prev["high"])
 
 
 def is_bearish_reversal_candle(df: pd.DataFrame) -> bool:
@@ -212,7 +213,7 @@ def is_bearish_reversal_candle(df: pd.DataFrame) -> bool:
     prev = df.iloc[-3]
     rng = max(float(bar["high"]) - float(bar["low"]), 1e-9)
     body = float(bar["open"]) - float(bar["close"])
-    return body > 0 and (body / rng) >= 0.55 and float(bar["close"]) < float(prev["low"])
+    return body > 0 and (body / rng) >= 0.50 and float(bar["close"]) < float(prev["low"])
 
 
 def compute_conviction_score(
@@ -229,7 +230,7 @@ def compute_conviction_score(
     if trend_4h in ("Bullish", "Bearish") and trend_4h == trend_1h == trend_15m:
         score += 35
     elif trend_1h in ("Bullish", "Bearish") and trend_1h == trend_15m:
-        score += 25
+        score += 20
 
     if adx >= ADX_MIN:
         score += 15
@@ -246,9 +247,9 @@ def compute_conviction_score(
 
     final_score = min(score, 100)
     label = (
-        "A+ SETUP (90-100)"
+        "4H/1H/15M A+ (90-100)"
         if final_score >= 90
-        else ("SOLID SETUP (70-89)" if final_score >= SIGNAL_MIN_SCORE else "WAIT (< 70)")
+        else ("4H/1H/15M SOLID (75-89)" if final_score >= SIGNAL_MIN_SCORE else "WAIT (< 75)")
     )
     return final_score, label
 
@@ -332,7 +333,7 @@ def evaluate_asset(
             "tp3": None,
             "rr": "1:0.0",
             "reason": "Awaiting Deriv candle feed (run deriv_relay.py).",
-            "note": f"Awaiting clean data feed for {name}.",
+            "note": f"Awaiting clean 4H/1H/15m data for {name}.",
             "bar_id": "",
         }
 
@@ -418,8 +419,8 @@ def evaluate_asset(
             "note": f"Quiet market on {name}. Standing aside.",
         }
 
-    aligned_bull = (trend_1h == "Bullish" and trend_15m == "Bullish") and (plus_di >= minus_di)
-    aligned_bear = (trend_1h == "Bearish" and trend_15m == "Bearish") and (minus_di >= plus_di)
+    aligned_bull = (trend_4h == "Bullish" and trend_1h == "Bullish" and trend_15m == "Bullish") and (plus_di >= minus_di)
+    aligned_bear = (trend_4h == "Bearish" and trend_1h == "Bearish" and trend_15m == "Bearish") and (minus_di >= plus_di)
 
     if aligned_bear and is_bullish_reversal_candle(df_15m):
         return {
@@ -457,8 +458,8 @@ def evaluate_asset(
                 "tp1": tp1_px,
                 "tp2": tp2_px,
                 "tp3": tp3_px,
-                "reason": f"Score {score}/100 | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f} | RSI {rsi:.1f}",
-                "note": f"Clean R_25 Sniper BUY ({score}/100) — watch live candle movement to confirm direction before entering.",
+                "reason": f"4H+1H+15m Bullish | Score {score}/100 | Tight SL | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"R_25 BUY ({score}/100) aligned across 4H, 1H, and 15m — watch live price movement to confirm before entering.",
             }
         else:
             entry_px, sl_px, tp1_px, tp2_px, tp3_px = compute_sniper_sell_levels(
@@ -473,8 +474,8 @@ def evaluate_asset(
                 "tp1": tp1_px,
                 "tp2": tp2_px,
                 "tp3": tp3_px,
-                "reason": f"Score {score}/100 | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX {adx:.1f} | RSI {rsi:.1f}",
-                "note": f"Clean R_25 Sniper SELL ({score}/100) — watch live candle movement to confirm direction before entering.",
+                "reason": f"4H+1H+15m Bearish | Score {score}/100 | Tight SL | ADX {adx:.1f} | RSI {rsi:.1f}",
+                "note": f"R_25 SELL ({score}/100) aligned across 4H, 1H, and 15m — watch live price movement to confirm before entering.",
             }
 
     return {
@@ -482,8 +483,8 @@ def evaluate_asset(
         "decision": f"WAIT ({score}/{SIGNAL_MIN_SCORE} MIN)",
         "signal": None,
         "rr": "1:0.0",
-        "reason": f"Score {score}/100 (needs {SIGNAL_MIN_SCORE}) | 4H:{trend_4h} 1H:{trend_1h} 15m:{trend_15m} | ADX:{adx:.1f}",
-        "note": f"Standing aside on {name} until 1H + 15m align with score >= {SIGNAL_MIN_SCORE}.",
+        "reason": f"Score {score}/100 (needs {SIGNAL_MIN_SCORE}) | 4H:{trend_4h} | 1H:{trend_1h} | 15m:{trend_15m} | ADX:{adx:.1f}",
+        "note": f"Waiting for 4H + 1H + 15m alignment and score >= {SIGNAL_MIN_SCORE} on {name}.",
     }
 
 
@@ -543,9 +544,11 @@ async def run_market_scan(force_broadcast: bool = False) -> Dict[str, Dict[str, 
         res = evaluate_asset(asset, tf_data.get("1h", []), tf_data.get("15m", []))
         updated[sym] = res
 
-        alert_key = f"{res['signal']}_{res['score']}_{res['bar_id']}"
-        if res.get("signal") and LAST_ALERTED_BAR.get(sym) != alert_key:
+        sig = res.get("signal")
+        alert_key = f"{sig}_{res['bar_id']}"
+        if sig and LAST_ALERTED_BAR.get(sym) != alert_key:
             LAST_ALERTED_BAR[sym] = alert_key
+            LAST_SIGNAL_SIDE[sym] = sig
             send_telegram_message(format_telegram_card(res))
         elif force_broadcast:
             send_telegram_message(format_telegram_card(res))
@@ -625,13 +628,13 @@ async def dashboard() -> str:
                 "score": 0,
                 "grade": "LOADING",
                 "rr": "1:0.0",
-                "reason": "Initializing R_25 scanner...",
+                "reason": "Initializing R_25 4H/1H/15m scanner...",
                 "note": "Please refresh in a few seconds.",
             },
         )
         badge_bg = "#14532d" if res["signal"] == "BUY" else ("#7f1d1d" if res["signal"] == "SELL" else "#1e293b")
         badge_border = "#22c55e" if res["signal"] == "BUY" else ("#ef4444" if res["signal"] == "SELL" else "#475569")
-        score_color = "#22c55e" if res["score"] >= 85 else ("#facc15" if res["score"] >= 70 else "#94a3b8")
+        score_color = "#22c55e" if res["score"] >= 85 else ("#facc15" if res["score"] >= 75 else "#94a3b8")
 
         levels_html = ""
         if res.get("signal"):
@@ -666,7 +669,7 @@ async def dashboard() -> str:
                 4H: {res['trend_4h']} | 1H: {res['trend_1h']} | 15m: {res['trend_15m']} | ADX: {res['adx']} | RSI: {res['rsi']}
             </div>
             <div style="color:#facc15;font-size:13px;margin-bottom:10px;">
-                Status: {'🎯 R_25 Sniper Signal Active — Confirm Live Flow Before Entry' if res.get('signal') else '⏸️ Waiting for Clean R_25 Setup'} (R:R {res['rr']})
+                Status: {'🎯 R_25 4H/1H/15m Signal Active — Confirm Live Flow Before Entry' if res.get('signal') else '⏸️ Waiting for Clean 4H/1H/15m Setup'} (R:R {res['rr']})
             </div>
             {levels_html}
             <div style="background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:10px;color:#cbd5e1;font-size:13px;">
@@ -682,14 +685,14 @@ async def dashboard() -> str:
     <!DOCTYPE html>
     <html>
     <head>
-        <title>SignalPro R_25 Focused Desk</title>
+        <title>SignalPro R_25 4H/1H/15m Desk</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
     </head>
     <body style="background:#090d16;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;padding:24px;">
         <div style="max-width:740px;margin:0 auto;">
             <div style="text-align:center;margin-bottom:20px;">
-                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">🎯 SignalPro R_25 Focused Desk</h1>
-                <div style="color:#94a3b8;font-size:13px;">Single-Asset Focus: Volatility 25 Index (R_25) Only • Plain 4H/1H/15m • Tight SL • Reversal Guard</div>
+                <h1 style="color:#38bdf8;margin:0 0 6px 0;font-size:24px;">🎯 SignalPro R_25 4H/1H/15m Desk</h1>
+                <div style="color:#94a3b8;font-size:13px;">R_25 Only • 4H + 1H + 15m Alignment • Tight SL • Reversal Guard</div>
             </div>
             <a href="/trigger-broadcast" style="display:block;text-align:center;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;padding:14px;border-radius:10px;margin-bottom:20px;">
                 🚀 Force Check & Broadcast R_25 Status
