@@ -1,221 +1,469 @@
-# pyright: reportCallIssue=false
-import requests
+
 import asyncio
 import json
+import logging
 import os
-import random
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+import requests
 import websockets
 
-RENDER_URL = os.getenv("RENDER_URL", "https://gold-ai-app-vpd6.onrender.com").rstrip("/")
+# Load local .env variables when python-dotenv is installed.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+
+# ============================================================
+# DERIV R_75 RELAY
+# Real market data only.
+# Sends candles to Render.
+# DOES NOT place or manage trades.
+# ============================================================
+
+APP_NAME = "R_75 Deriv Relay"
+
+DERIV_WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
+# Your existing Render application.
+RENDER_URL = os.getenv(
+    "RENDER_URL",
+    "https://gold-ai-app-vpd6.onrender.com"
+).rstrip("/")
+
+INGEST_URL = f"{RENDER_URL}/ingest-deriv"
+
+# Must match FEED_SECRET configured in your Render environment.
 FEED_SECRET = os.getenv("FEED_SECRET", "").strip()
-DERIV_APP_ID = os.getenv("DERIV_APP_ID", "3561ZJZEkaRJhonlU8aeP").strip()
-DERIV_PAT = os.getenv(
-    "DERIV_TOKEN",
-    "pat_43f630fceb4d336f3ac0f4bfe43f51c767ac6cb0e447a2ffed55da030dbaba6b",
-).strip()
 
-SYMBOLS = ["R_75", "R_25"]
-POLL_INTERVAL_SECONDS = 600  # 10 minutes
-ALLOW_SYNTHETIC_FALLBACK = os.getenv("ALLOW_SYNTHETIC_FALLBACK", "1") == "1"
+# R_75 only.
+SYMBOL = "R_75"
 
-BASE_PRICES: Dict[str, float] = {
-    "R_75": 42500.0,
-    "R_25": 3050.0,
+# Deriv candle intervals.
+TIMEFRAMES = {
+    "1h": 3600,
+    "15m": 900,
+    "5m": 300,
 }
 
+# Request enough history for the strategy.
+CANDLE_COUNT = 240
 
-def generate_fallback_candles(
-    symbol: str,
-    granularity_seconds: int,
-    count: int = 220,
+# Minimum candle counts required before sending data.
+MINIMUM_CANDLES = {
+    "1h": 80,
+    "15m": 60,
+    "5m": 60,
+}
+
+# Poll every five minutes.
+POLL_INTERVAL_SECONDS = 300
+
+# Network timeouts.
+WEBSOCKET_OPEN_TIMEOUT = 20
+WEBSOCKET_RESPONSE_TIMEOUT = 25
+RENDER_POST_TIMEOUT = 30
+
+# Basic logging.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+logger = logging.getLogger(APP_NAME)
+
+
+# ============================================================
+# CANDLE VALIDATION
+# ============================================================
+
+def validate_candles(
+    candles: Any,
+    timeframe: str,
 ) -> List[Dict[str, Any]]:
-    rng = random.Random(f"{symbol}-{granularity_seconds}")
-    price = BASE_PRICES.get(symbol, 1000.0)
-    now_epoch = int(time.time())
-    start_epoch = now_epoch - (count * granularity_seconds)
+    """
+    Validate and clean real Deriv candle data.
 
-    drift = 0.0018 if symbol == "R_75" else 0.0012
-    vol_scale = 0.0045 if symbol == "R_75" else 0.0025
+    No synthetic candles or fallback values are generated.
+    """
 
-    candles: List[Dict[str, Any]] = []
-    for i in range(count):
-        open_p = price
-        pct_move = drift + rng.gauss(0.0, vol_scale)
-        close_p = max(1.0, open_p * (1.0 + pct_move))
-        wick_up = abs(rng.gauss(0.0, vol_scale * 0.7)) * max(open_p, close_p)
-        wick_dn = abs(rng.gauss(0.0, vol_scale * 0.7)) * min(open_p, close_p)
-        high_p = max(open_p, close_p) + wick_up
-        low_p = max(0.5, min(open_p, close_p) - wick_dn)
+    if not isinstance(candles, list):
+        raise ValueError(f"{timeframe}: candle response is not a list")
 
-        candles.append(
-            {
-                "open": round(open_p, 4),
-                "high": round(high_p, 4),
-                "low": round(low_p, 4),
-                "close": round(close_p, 4),
-                "epoch": start_epoch + (i * granularity_seconds),
-            }
-        )
-        price = close_p
+    granularity = TIMEFRAMES[timeframe]
+    cleaned: Dict[int, Dict[str, Any]] = {}
 
-    return candles
+    for candle in candles:
+        if not isinstance(candle, dict):
+            continue
 
-
-def build_fallback_payload(count: int = 220) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
-    payload: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
-    for sym in SYMBOLS:
-        payload[sym] = {
-            "1h": generate_fallback_candles(sym, 3600, count=count),
-            "15m": generate_fallback_candles(sym, 900, count=count),
-        }
-    return payload
-
-
-def get_otp_ws_url() -> Optional[str]:
-    headers = {
-        "Authorization": f"Bearer {DERIV_PAT}",
-        "Deriv-App-ID": DERIV_APP_ID,
-        "Content-Type": "application/json",
-    }
-    try:
-        acct_resp = requests.get(
-            "https://api.derivws.com/trading/v1/options/accounts",
-            headers=headers,
-            timeout=15,
-        )
-        print(f"[RELAY] Accounts check -> {acct_resp.status_code}: {acct_resp.text[:180]}")
-        if acct_resp.status_code != 200:
-            return None
-
-        payload = acct_resp.json()
-        accounts = payload.get("data") or payload.get("accounts") or []
-        if not accounts:
-            return None
-
-        first = accounts[0]
-        acct_id = first.get("id") or first.get("account_id") or first.get("loginid")
-        if not acct_id:
-            return None
-
-        otp_resp = requests.post(
-            f"https://api.derivws.com/trading/v1/options/accounts/{acct_id}/otp",
-            headers=headers,
-            timeout=15,
-        )
-        print(f"[RELAY] OTP check ({acct_id}) -> {otp_resp.status_code}: {otp_resp.text[:180]}")
-        if otp_resp.status_code == 200:
-            otp_data = otp_resp.json().get("data") or otp_resp.json()
-            return otp_data.get("url")
-    except Exception as exc:
-        print(f"[RELAY] OTP lookup error: {type(exc).__name__}: {exc}")
-    return None
-
-
-async def pull_candles_from_ws(
-    ws_url: str,
-    use_headers: bool,
-    count: int = 220,
-) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
-    candles_by_symbol: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
-        sym: {"1h": [], "15m": []} for sym in SYMBOLS
-    }
-    extra_headers = (
-        {
-            "Authorization": f"Bearer {DERIV_PAT}",
-            "Deriv-App-ID": DERIV_APP_ID,
-        }
-        if use_headers
-        else None
-    )
-    req_id = 1
-    async with websockets.connect(
-        ws_url,
-        additional_headers=extra_headers,
-        open_timeout=15,
-        close_timeout=5,
-    ) as ws:
-        for sym in SYMBOLS:
-            for tf_label, granularity in [("1h", 3600), ("15m", 900)]:
-                req_payload = {
-                    "ticks_history": sym,
-                    "adjust_start_time": 1,
-                    "count": count,
-                    "end": "latest",
-                    "granularity": granularity,
-                    "style": "candles",
-                    "req_id": req_id,
-                }
-                req_id += 1
-                await ws.send(json.dumps(req_payload))
-                raw = await asyncio.wait_for(ws.recv(), timeout=15)
-                data = json.loads(raw)
-                for c in data.get("candles", []):
-                    candles_by_symbol[sym][tf_label].append(
-                        {
-                            "open": c.get("open"),
-                            "high": c.get("high"),
-                            "low": c.get("low"),
-                            "close": c.get("close"),
-                            "epoch": c.get("epoch"),
-                        }
-                    )
-                await asyncio.sleep(0.1)
-    return candles_by_symbol
-
-
-async def fetch_candles() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
-    public_ws = "wss://api.derivws.com/trading/v1/options/ws/public"
-    try:
-        candles = await pull_candles_from_ws(public_ws, use_headers=False)
-        if any(len(v["1h"]) > 0 or len(v["15m"]) > 0 for v in candles.values()):
-            print(f"[RELAY] Fetched live candles via {public_ws}")
-            return candles
-    except Exception as exc:
-        print(f"[RELAY] Public WS failed: {type(exc).__name__}: {exc}")
-
-    otp_ws = get_otp_ws_url()
-    if otp_ws:
         try:
-            candles = await pull_candles_from_ws(otp_ws, use_headers=False)
-            if any(len(v["1h"]) > 0 or len(v["15m"]) > 0 for v in candles.values()):
-                print("[RELAY] Fetched live candles via OTP WS")
-                return candles
-        except Exception as exc:
-            print(f"[RELAY] OTP WS failed: {type(exc).__name__}: {exc}")
+            epoch = int(candle["epoch"])
+            open_price = float(candle["open"])
+            high_price = float(candle["high"])
+            low_price = float(candle["low"])
+            close_price = float(candle["close"])
 
-    if ALLOW_SYNTHETIC_FALLBACK:
-        print("[RELAY] WS/OTP returned no candles; using fallback feeder for /ingest-deriv test.")
-        return build_fallback_payload(count=220)
+        except (KeyError, TypeError, ValueError):
+            continue
 
-    return {sym: {"1h": [], "15m": []} for sym in SYMBOLS}
+        values = [
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+        ]
+
+        # Reject invalid or non-positive prices.
+        if not all(
+            value > 0 and value < float("inf")
+            for value in values
+        ):
+            continue
+
+        # Reject impossible OHLC relationships.
+        if high_price < low_price:
+            continue
+
+        if high_price < max(open_price, close_price):
+            continue
+
+        if low_price > min(open_price, close_price):
+            continue
+
+        # Reject invalid timestamps.
+        if epoch <= 0:
+            continue
+
+        cleaned[epoch] = {
+            "epoch": epoch,
+            "open": open_price,
+            "high": high_price,
+            "low": low_price,
+            "close": close_price,
+        }
+
+    result = [
+        cleaned[epoch]
+        for epoch in sorted(cleaned)
+    ]
+
+    minimum = MINIMUM_CANDLES[timeframe]
+
+    if len(result) < minimum:
+        raise ValueError(
+            f"{timeframe}: only {len(result)} valid candles; "
+            f"{minimum} required"
+        )
+
+    # Check that the latest returned candle is not excessively old.
+    latest_epoch = result[-1]["epoch"]
+    current_epoch = int(time.time())
+
+    age_seconds = current_epoch - latest_epoch
+
+    if age_seconds < 0:
+        raise ValueError(
+            f"{timeframe}: candle timestamp is in the future"
+        )
+
+    if age_seconds > granularity * 2.5:
+        raise ValueError(
+            f"{timeframe}: latest candle is stale "
+            f"({age_seconds} seconds old)"
+        )
+
+    return result[-CANDLE_COUNT:]
 
 
-def push_to_render(candles_by_symbol: Dict[str, Dict[str, List[Dict[str, Any]]]]) -> None:
-    headers = {"Content-Type": "application/json"}
-    if FEED_SECRET:
-        headers["x-feed-secret"] = FEED_SECRET
-    resp = requests.post(
-        f"{RENDER_URL}/ingest-deriv",
-        headers=headers,
-        json={"candles_by_symbol": candles_by_symbol, "force_broadcast": False},
-        timeout=25,
+# ============================================================
+# DERIV WEBSOCKET REQUEST
+# ============================================================
+
+async def request_candles(
+    websocket,
+    symbol: str,
+    timeframe: str,
+    granularity: int,
+    request_id: int,
+) -> List[Dict[str, Any]]:
+    """
+    Request historical candles from Deriv.
+
+    Uses the public market-data endpoint.
+    No account authorization is required.
+    """
+
+    request = {
+        "ticks_history": symbol,
+        "adjust_start_time": 1,
+        "count": CANDLE_COUNT,
+        "end": "latest",
+        "granularity": granularity,
+        "style": "candles",
+        "req_id": request_id,
+    }
+
+    await websocket.send(json.dumps(request))
+
+    deadline = time.monotonic() + WEBSOCKET_RESPONSE_TIMEOUT
+
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            break
+
+        raw_message = await asyncio.wait_for(
+            websocket.recv(),
+            timeout=remaining,
+        )
+
+        message = json.loads(raw_message)
+
+        # Ignore messages belonging to another request.
+        if message.get("req_id") != request_id:
+            continue
+
+        if message.get("error"):
+            error_message = message["error"].get(
+                "message",
+                "Unknown Deriv API error",
+            )
+
+            raise RuntimeError(
+                f"Deriv rejected {timeframe} request: {error_message}"
+            )
+
+        history = message.get("candles")
+
+        if not isinstance(history, list):
+            raise ValueError(
+                f"Deriv returned no candle list for {timeframe}"
+            )
+
+        return history
+
+    raise TimeoutError(
+        f"Timed out waiting for Deriv {timeframe} candles"
     )
-    print(f"[RELAY] Render /ingest-deriv -> {resp.status_code}: {resp.text[:250]}")
 
+
+# ============================================================
+# FETCH ALL TIMEFRAMES
+# ============================================================
+
+async def fetch_deriv_market_data() -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Connect to Deriv and fetch:
+      - 1H candles
+      - 15M candles
+      - 5M candles
+
+    All three timeframes must pass validation.
+    """
+
+    collected: Dict[str, List[Dict[str, Any]]] = {}
+
+    logger.info("Connecting to Deriv public market-data feed...")
+
+    async with websockets.connect(
+        DERIV_WS_URL,
+        open_timeout=WEBSOCKET_OPEN_TIMEOUT,
+        close_timeout=5,
+        ping_interval=20,
+        ping_timeout=20,
+        max_size=5_000_000,
+    ) as websocket:
+
+        logger.info("Connected to Deriv.")
+
+        request_id = 100
+
+        for timeframe, granularity in TIMEFRAMES.items():
+            logger.info(
+                "Requesting %s candles for %s...",
+                timeframe,
+                SYMBOL,
+            )
+
+            raw_candles = await request_candles(
+                websocket=websocket,
+                symbol=SYMBOL,
+                timeframe=timeframe,
+                granularity=granularity,
+                request_id=request_id,
+            )
+
+            request_id += 1
+
+            valid_candles = validate_candles(
+                raw_candles,
+                timeframe,
+            )
+
+            collected[timeframe] = valid_candles
+
+            logger.info(
+                "%s: received %s valid candles.",
+                timeframe,
+                len(valid_candles),
+            )
+
+    return collected
+
+
+# ============================================================
+# SEND DATA TO RENDER
+# ============================================================
+
+def send_candles_to_render(
+    candles_by_timeframe: Dict[str, List[Dict[str, Any]]],
+) -> bool:
+    """
+    Send validated real candles to the Render application.
+
+    The payload matches the main.py /ingest-deriv endpoint.
+    """
+
+    if not FEED_SECRET:
+        raise RuntimeError(
+            "FEED_SECRET is missing. Add the same non-empty "
+            "FEED_SECRET to your local .env file and Render."
+        )
+
+    required_timeframes = {"1h", "15m", "5m"}
+
+    if set(candles_by_timeframe.keys()) != required_timeframes:
+        raise ValueError(
+            "Refusing to send incomplete timeframe data."
+        )
+
+    payload = {
+        "candles_by_symbol": {
+            SYMBOL: candles_by_timeframe
+        },
+        "force_broadcast": False,
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-feed-secret": FEED_SECRET,
+    }
+
+    logger.info("Sending R_75 candles to Render...")
+
+    response = requests.post(
+        INGEST_URL,
+        json=payload,
+        headers=headers,
+        timeout=RENDER_POST_TIMEOUT,
+    )
+
+    if response.status_code < 200 or response.status_code >= 300:
+        raise RuntimeError(
+            f"Render rejected the candle feed. "
+            f"HTTP {response.status_code}: "
+            f"{response.text[:500]}"
+        )
+
+    logger.info(
+        "Render accepted the candle feed. HTTP %s",
+        response.status_code,
+    )
+
+    try:
+        result = response.json()
+        logger.info("Render response: %s", result)
+    except ValueError:
+        logger.info("Render returned a non-JSON success response.")
+
+    return True
+
+
+# ============================================================
+# ONE COMPLETE RELAY CYCLE
+# ============================================================
+
+async def run_relay_cycle() -> None:
+    """
+    Fetch all required timeframes and send them to Render.
+
+    If any timeframe fails validation, nothing is sent.
+    """
+
+    logger.info("Starting R_75 relay cycle.")
+
+    candles = await fetch_deriv_market_data()
+
+    send_candles_to_render(candles)
+
+    logger.info("R_75 relay cycle completed successfully.")
+
+
+# ============================================================
+# MAIN LOOP
+# ============================================================
 
 async def main() -> None:
-    while True:
-        candles = await fetch_candles()
-        if any(len(v["1h"]) > 0 or len(v["15m"]) > 0 for v in candles.values()):
-            push_to_render(candles)
-        else:
-            print("[RELAY] Still 0 candles; skipped push.")
-        if os.getenv("RELAY_ONCE", "0") == "1":
-            break
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+    logger.info("==========================================")
+    logger.info("R_75 DERIV RELAY STARTED")
+    logger.info("Symbol: %s", SYMBOL)
+    logger.info("Timeframes: 1H, 15M, 5M")
+    logger.info("Polling interval: %s seconds", POLL_INTERVAL_SECONDS)
+    logger.info("Render endpoint: %s", INGEST_URL)
+    logger.info("Signal-only system: no trades are placed.")
+    logger.info("==========================================")
 
+    if not FEED_SECRET:
+        logger.error(
+            "FEED_SECRET is missing. "
+            "Set it before starting the relay."
+        )
+        return
+
+    while True:
+        cycle_started = time.monotonic()
+
+        try:
+            await run_relay_cycle()
+
+        except asyncio.CancelledError:
+            logger.info("Relay shutdown requested.")
+            raise
+
+        except Exception as error:
+            logger.exception(
+                "Relay cycle failed: %s",
+                error,
+            )
+
+        elapsed = time.monotonic() - cycle_started
+
+        sleep_seconds = max(
+            1,
+            POLL_INTERVAL_SECONDS - int(elapsed),
+        )
+
+        logger.info(
+            "Next relay cycle in approximately %s seconds.",
+            sleep_seconds,
+        )
+
+        await asyncio.sleep(sleep_seconds)
+
+
+# ============================================================
+# START
+# ============================================================
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+
+    except KeyboardInterrupt:
+        logger.info("R_75 relay stopped by user.")

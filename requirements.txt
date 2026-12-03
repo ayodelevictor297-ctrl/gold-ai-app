@@ -1,7 +1,9 @@
 ﻿fastapi
 uvicorn
+numpy
 pandas
 requests
+websockets
+pydantic
 apscheduler
 openai
-websockets
