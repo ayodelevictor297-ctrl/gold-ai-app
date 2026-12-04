@@ -1,4 +1,4 @@
-"""Deriv public WebSocket client for R_75 and R_25 candles."""
+"""Deriv public WebSocket client for R_75 and R_25 candles via Cloudflare Relay."""
 
 from __future__ import annotations
 
@@ -28,9 +28,7 @@ logger = logging.getLogger(__name__)
 OnCandleClose = Callable[[str, int, int], Awaitable[None]]
 
 DERIV_ENDPOINTS = (
-    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
-    "wss://://derivws.com16929&l=EN&brand=deriv",
-    "wss://://binaryws.com",
+    "wss://deriv-relay.ayodelevictor297.workers.dev?app_id={app_id}",
 )
 
 
@@ -167,12 +165,6 @@ class DerivStream:
         logger.info("Connecting to Deriv market data via %s", url.split("?")[0])
         async with websockets.connect(
             url,
-            origin="https://deriv.com",
-            user_agent_header=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
             ping_interval=20,
             ping_timeout=20,
             close_timeout=5,
@@ -284,3 +276,10 @@ class DerivStream:
                 continue
 
             if msg_type == "candles":
+                self._handle_candles(data)
+            elif msg_type == "ohlc":
+                self._handle_ohlc(data)
+
+    def _handle_candles(self, data: dict) -> None:
+        passthrough = data.get("passthrough") or {}
+        echo = data.get("echo_req") or {}
