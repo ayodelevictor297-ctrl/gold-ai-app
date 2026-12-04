@@ -280,4 +280,3 @@ class DerivStream:
                 if symbol and gran:
                     key = (symbol, int(gran))
                     self._failures[key] = msg
-                    if key in self._ready:
