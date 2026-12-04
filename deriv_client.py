@@ -283,3 +283,4 @@ class DerivStream:
     def _handle_candles(self, data: dict) -> None:
         passthrough = data.get("passthrough") or {}
         echo = data.get("echo_req") or {}
+        
