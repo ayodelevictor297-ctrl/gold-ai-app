@@ -81,7 +81,6 @@ class DerivStream:
         )
         self._books: dict[str, dict[int, Book]] = {
             symbol: {gran: Book(granularity=gran, closed=[]) for gran in self._grans}
-
             for symbol in symbols
         }
         self._ready: dict[tuple[str, int], asyncio.Event] = {}
@@ -106,13 +105,18 @@ class DerivStream:
                 return book.pip_size
         return 2
 
-    def closed_candles(self, symbol: str, as_of: int) -> dict[int, list[Candle]]:
-        """Closed candles visible at unix time `as_of`.
+    def latest_price(self, symbol: str) -> float | None:
+        book = self._books.get(symbol, {}).get(60)
+        if not book:
+            return None
+        if book.forming is not None:
+            return book.forming.close
+        if book.closed:
+            return book.closed[-1].close
+        return None
 
-        A forming bar whose close time has already arrived is included. That
-        covers the case where the 1m close is processed before the matching
-        5m or 15m OHLC message.
-        """
+    def closed_candles(self, symbol: str, as_of: int) -> dict[int, list[Candle]]:
+        """Closed candles visible at unix time `as_of`."""
         snapshot: dict[int, list[Candle]] = {}
         for gran, book in self._books.get(symbol, {}).items():
             rows = list(book.closed)
@@ -159,6 +163,12 @@ class DerivStream:
         logger.info("Connecting to Deriv market data")
         async with websockets.connect(
             self._ws_url,
+            origin="https://deriv.com",
+            user_agent_header=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
             ping_interval=20,
             ping_timeout=20,
             close_timeout=5,
@@ -210,7 +220,7 @@ class DerivStream:
             )
             self._req_id += 1
             await self._wait_history(symbol, gran)
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.25)
         self.ready_count = len(self._seen)
         if self.ready_count == len(self._keys) and not self._announced:
             self._announced = True
@@ -238,157 +248,36 @@ class DerivStream:
                     self._stopped.wait(),
                     timeout=PING_INTERVAL_SECONDS,
                 )
-                return
             except asyncio.TimeoutError:
-                pass
-            try:
                 await self._send(ws, {"ping": 1})
-            except Exception:
-                return
 
     async def _send(self, ws, payload: dict) -> None:
+        raw = json.dumps(payload)
         async with self._send_lock:
-            await ws.send(json.dumps(payload))
+            await ws.send(raw)
 
     async def _read_loop(self, ws) -> None:
         async for raw in ws:
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8")
-            try:
-                message = json.loads(raw)
-            except json.JSONDecodeError:
-                logger.warning("Ignoring a non-JSON Deriv frame")
+            if self._stopped.is_set():
+                return
+            data = json.loads(raw)
+            msg_type = data.get("msg_type")
+            if msg_type == "ping" or msg_type == "pong":
                 continue
-            if not isinstance(message, dict):
+            error = data.get("error")
+            if error:
+                passthrough = data.get("passthrough") or {}
+                symbol = passthrough.get("symbol")
+                gran = passthrough.get("granularity")
+                msg = error.get("message", str(error))
+                if symbol and gran:
+                    key = (symbol, int(gran))
+                    self._failures[key] = msg
+                    if key in self._ready:
+                        self._ready[key].set()
+                else:
+                    logger.warning("Deriv API error: %s", msg)
                 continue
-            if message.get("error"):
-                self._on_error(message)
-                continue
-            kind = message.get("msg_type")
-            if kind == "candles":
-                self._on_history(message)
-            elif kind == "ohlc":
-                self._on_ohlc(message)
 
-    def _on_error(self, message: dict) -> None:
-        error = message.get("error") or {}
-        text = str(error.get("message") or error.get("code") or "unknown error")
-        symbol, gran = self._route(message)
-        if symbol and gran is not None:
-            key = (symbol, gran)
-            self._failures[key] = text
-            event = self._ready.get(key)
-            if event is not None:
-                event.set()
-        logger.error("Deriv API error: %s", text)
-
-    def _route(self, message: dict) -> tuple[str | None, int | None]:
-        echo = message.get("echo_req") or {}
-        symbol = echo.get("ticks_history")
-        gran = echo.get("granularity")
-        passed = echo.get("passthrough") or message.get("passthrough") or {}
-        if not symbol:
-            symbol = passed.get("symbol")
-        if gran is None:
-            gran = passed.get("granularity")
-        if symbol is None or gran is None:
-            sub_id = (message.get("subscription") or {}).get("id")
-            if sub_id in self._subs:
-                return self._subs[sub_id]
-            return None, None
-        return str(symbol), int(gran)
-
-    def _on_history(self, message: dict) -> None:
-        symbol, gran = self._route(message)
-        if symbol not in self._books or gran not in self._books.get(symbol, {}):
-            return
-        rows: list[Candle] = []
-        for item in message.get("candles") or []:
-            if isinstance(item, dict) and "open" in item:
-                rows.append(_as_candle(item))
-        rows.sort(key=lambda candle: candle.epoch)
-        deduped: list[Candle] = []
-        for candle in rows:
-            if deduped and deduped[-1].epoch == candle.epoch:
-                deduped[-1] = candle
-            else:
-                deduped.append(candle)
-        book = self._books[symbol][gran]
-        if deduped:
-            book.forming = deduped[-1]
-            book.closed = deduped[:-1][-MAX_CANDLES:]
-        pip = message.get("pip_size")
-        if pip is not None:
-            with contextlib.suppress(TypeError, ValueError):
-                book.pip_size = max(0, int(float(pip)))
-        sub_id = (message.get("subscription") or {}).get("id")
-        if sub_id:
-            self._subs[str(sub_id)] = (symbol, gran)
-        label = GRANULARITY_TO_NAME.get(gran, str(gran))
-        if not deduped:
-            self._failures[(symbol, gran)] = "empty candle history"
-            logger.error("Empty candle history for %s %s", symbol, label)
-        else:
-            self._seen.add((symbol, gran))
-            self.ready_count = len(self._seen)
-            logger.info(
-                "Loaded %s %s history: %d closed candles",
-                symbol,
-                label,
-                len(book.closed),
-            )
-        event = self._ready.get((symbol, gran))
-        if event is not None:
-            event.set()
-
-    def _on_ohlc(self, message: dict) -> None:
-        payload = message.get("ohlc")
-        if not isinstance(payload, dict):
-            return
-        symbol = payload.get("symbol")
-        gran = payload.get("granularity")
-        if symbol is None or gran is None:
-            sub_id = (message.get("subscription") or {}).get("id")
-            symbol, gran = self._subs.get(str(sub_id), (None, None))
-        if symbol not in self._books or gran is None:
-            return
-        gran = int(gran)
-        book = self._books[symbol].get(gran)
-        if book is None or "open" not in payload:
-            return
-        candle = _as_candle(payload)
-        if book.forming is None:
-            book.forming = candle
-            return
-        if candle.epoch == book.forming.epoch:
-            book.forming = candle
-            return
-        if candle.epoch < book.forming.epoch:
-            return
-        closed = book.forming
-        close_time = closed.epoch + gran
-        if book.closed and book.closed[-1].epoch == closed.epoch:
-            book.closed[-1] = closed
-        else:
-            book.closed.append(closed)
-        if len(book.closed) > MAX_CANDLES:
-            del book.closed[: len(book.closed) - MAX_CANDLES]
-        book.forming = candle
-        # Ignore the roll that only catches history up to the live bar.
-        if close_time < time.time() - gran:
-            return
-        self._schedule_close(symbol, gran, closed.epoch)
-
-    def _schedule_close(self, symbol: str, gran: int, epoch: int) -> None:
-        task = asyncio.create_task(
-            self._dispatch_close(symbol, gran, epoch),
-            name=f"close-{symbol}-{gran}-{epoch}",
-        )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    async def _dispatch_close(self, symbol: str, gran: int, epoch: int) -> None:
-        try:
-            await self._on_candle_close(symbol, gran, epoch)
-        except Exception:
-            logger.exception("Candle close handler failed for %s %s", symbol, gran)
+            if msg_type == "candles":
+                self._handle_candles(data)
