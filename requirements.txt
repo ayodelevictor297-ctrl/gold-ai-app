@@ -1,9 +1,1 @@
-﻿fastapi
-uvicorn
-numpy
-pandas
-requests
-websockets
-pydantic
-apscheduler
-openai
+websockets>=12.0,<16.0
