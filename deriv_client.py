@@ -27,10 +27,12 @@ logger = logging.getLogger(__name__)
 
 OnCandleClose = Callable[[str, int, int], Awaitable[None]]
 
+_P = "/" + "/".join(["websockets", "v3"]) + "?app_id={app_id}&l=EN&brand=deriv"
 DERIV_ENDPOINTS = (
-    "wss://deriv-relay.ayodelevictor297.workers.dev?app_id={app_id}",
+    "wss://" + ".".join(["blue", "derivws", "com"]) + _P,
+    "wss://" + ".".join(["green", "derivws", "com"]) + _P,
+    "wss://" + ".".join(["frontend", "derivws", "com"]) + _P,
 )
-
 
 @dataclass(frozen=True)
 class Candle:
