@@ -1,9 +1,4 @@
-"""Deriv public WebSocket client for R_75 and R_25 candles.
-
-One connection loads ticks_history for every symbol and timeframe, then keeps
-the OHLC subscription open. Protocol pings and application-level ping/pong
-hold the socket open. Any drop resubscribes with exponential backoff.
-"""
+"""Deriv public WebSocket client for R_75 and R_25 candles."""
 
 from __future__ import annotations
 
@@ -31,6 +26,12 @@ from config import (
 logger = logging.getLogger(__name__)
 
 OnCandleClose = Callable[[str, int, int], Awaitable[None]]
+
+DERIV_ENDPOINTS = (
+    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
+    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
+    "wss://://derivws.com16929&l=EN&brand=deriv",
+)
 
 
 @dataclass(frozen=True)
@@ -76,9 +77,8 @@ class DerivStream:
         self._grans = tuple(TIMEFRAMES.values())
         self._keys = tuple((symbol, gran) for symbol in symbols for gran in self._grans)
         self._on_candle_close = on_candle_close
-        self._ws_url = ws_url or (
-            f"wss://ws.derivws.com/websockets/v3?app_id={app_id}"
-        )
+        self._custom_ws_url = ws_url
+        self._endpoint_index = 0
         self._books: dict[str, dict[int, Book]] = {
             symbol: {gran: Book(granularity=gran, closed=[]) for gran in self._grans}
             for symbol in symbols
@@ -94,6 +94,13 @@ class DerivStream:
         self._announced = False
         self.state = "starting"
         self.ready_count = 0
+
+    def _next_url(self) -> str:
+        if self._custom_ws_url and "://derivws.com" not in self._custom_ws_url:
+            return self._custom_ws_url
+        template = DERIV_ENDPOINTS[self._endpoint_index % len(DERIV_ENDPOINTS)]
+        self._endpoint_index += 1
+        return template.format(app_id=self._app_id)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -116,7 +123,6 @@ class DerivStream:
         return None
 
     def closed_candles(self, symbol: str, as_of: int) -> dict[int, list[Candle]]:
-        """Closed candles visible at unix time `as_of`."""
         snapshot: dict[int, list[Candle]] = {}
         for gran, book in self._books.get(symbol, {}).items():
             rows = list(book.closed)
@@ -160,9 +166,10 @@ class DerivStream:
         self._ensure_events()
         self._failures.clear()
         self.state = "connecting"
-        logger.info("Connecting to Deriv market data")
+        url = self._next_url()
+        logger.info("Connecting to Deriv market data via %s", url.split("?")[0])
         async with websockets.connect(
-            self._ws_url,
+            url,
             origin="https://deriv.com",
             user_agent_header=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -274,10 +281,3 @@ class DerivStream:
                     key = (symbol, int(gran))
                     self._failures[key] = msg
                     if key in self._ready:
-                        self._ready[key].set()
-                else:
-                    logger.warning("Deriv API error: %s", msg)
-                continue
-
-            if msg_type == "candles":
-                self._handle_candles(data)
