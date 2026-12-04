@@ -28,11 +28,9 @@ logger = logging.getLogger(__name__)
 OnCandleClose = Callable[[str, int, int], Awaitable[None]]
 
 DERIV_ENDPOINTS = (
-    "wss://://derivws.com",
-    "wss://://derivws.com",
-    "wss://://derivws.com",
+    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
+    "wss://://derivws.com16929&l=EN&brand=deriv",
     "wss://://binaryws.com",
-    "wss://ws.derivws.com/websockets/v3?app_id={app_id}&l=EN",
 )
 
 
@@ -169,7 +167,7 @@ class DerivStream:
         logger.info("Connecting to Deriv market data via %s", url.split("?")[0])
         async with websockets.connect(
             url,
-            origin="https://app.deriv.com",
+            origin="https://deriv.com",
             user_agent_header=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -281,3 +279,8 @@ class DerivStream:
                     self._failures[key] = msg
                     if key in self._ready:
                         self._ready[key].set()
+                else:
+                    logger.warning("Deriv API error: %s", msg)
+                continue
+
+            if msg_type == "candles":
