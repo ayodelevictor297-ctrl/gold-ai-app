@@ -80,7 +80,8 @@ class DerivStream:
             f"wss://ws.derivws.com/websockets/v3?app_id={app_id}"
         )
         self._books: dict[str, dict[int, Book]] = {
-            symbol: {gran: Book(granularity=gran) for gran in self._grans}
+            symbol: {gran: Book(granularity=gran, closed=[]) for gran in self._grans}
+
             for symbol in symbols
         }
         self._ready: dict[tuple[str, int], asyncio.Event] = {}
