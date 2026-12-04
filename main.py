@@ -21,7 +21,7 @@ from strategy import SniperEngine
 logger = logging.getLogger("deriv_sniper")
 
 STARTUP_TEXT = "🟢 Deriv Sniper Bot Online (R_75 & R_25)"
-TELEGRAM_URL = "https://telegram.org{token}/sendMessage"
+TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 FATAL_HTTP = {400, 401, 403, 404}
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -61,7 +61,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
     <span id="status-badge" class="badge warn">Loading...</span>
   </div>
-
   <div class="grid">
     <div class="card">
       <div class="label">Volatility 75 (R_75)</div>
@@ -74,22 +73,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="sub">Live Stream Feed</div>
     </div>
   </div>
-
   <div class="card" style="margin-bottom: 16px;">
     <div class="label">Engine Health & Keep-Alive</div>
     <div id="streams-info" style="font-size: 14px; font-weight: 600;">Checking streams...</div>
     <div class="sub">Keep this tab open on your phone or Chrome to keep Render active 24/7.</div>
   </div>
-
   <button id="test-btn" class="btn" onclick="sendTestSignal()">Send Test Signal to Telegram</button>
   <div id="toast" class="toast"></div>
-
   <div class="log-box">
     <div class="label">Recent Signals Sent</div>
     <div id="signals-list"><div class="sub">No signals triggered yet — scanning for strict sniper structure...</div></div>
   </div>
 </div>
-
 <script>
 async function refreshStatus() {
   try {
@@ -107,7 +102,6 @@ async function refreshStatus() {
     document.getElementById('price-R_25').textContent = data.prices.R_25 !== null ? data.prices.R_25 : 'Waiting...';
     document.getElementById('streams-info').textContent =
       `Active Timeframe Streams: ${data.streams} / 12  |  Last Ping: ${new Date().toLocaleTimeString()}`;
-
     const list = document.getElementById('signals-list');
     if (data.recent_signals && data.recent_signals.length > 0) {
       list.innerHTML = data.recent_signals.map(s => `<div class="log-item">${s}</div>`).join('');
@@ -116,7 +110,6 @@ async function refreshStatus() {
     document.getElementById('status-badge').textContent = 'WAKING UP...';
   }
 }
-
 async function sendTestSignal() {
   const btn = document.getElementById('test-btn');
   const toast = document.getElementById('toast');
@@ -132,15 +125,12 @@ async function sendTestSignal() {
   btn.disabled = false;
   setTimeout(() => { toast.textContent = ''; }, 5000);
 }
-
 refreshStatus();
 setInterval(refreshStatus, 5000);
 </script>
 </body>
 </html>
 """
-
-
 class HealthServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -222,21 +212,21 @@ def start_health_server(host: str, port: int, holder: dict) -> HealthServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/api/status":
                 self._send_json(self._status_payload(), include_body=True)
             else:
                 self._send_html(DASHBOARD_HTML, include_body=True)
 
-        def do_HEAD(self) -> None:  # noqa: N802
+        def do_HEAD(self) -> None:
             if self.path == "/api/status":
                 self._send_json(self._status_payload(), include_body=False)
             else:
                 self._send_html(DASHBOARD_HTML, include_body=False)
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if self.path == "/api/test-telegram":
-                telegram: Telegram | None = holder.get("telegram")
+                telegram = holder.get("telegram")
                 if telegram is None:
                     self._send_json({"ok": False, "error": "Telegram not initialized"}, True)
                     return
@@ -248,3 +238,150 @@ def start_health_server(host: str, port: int, holder: dict) -> HealthServer:
                     )
                     self._send_json({"ok": True}, True)
                 except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, True)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def _status_payload(self) -> dict:
+            client = holder.get("client")
+            prices = {}
+            for sym in SYMBOLS:
+                fn = getattr(client, "latest_price", None)
+                prices[sym] = fn(sym) if callable(fn) else None
+            return {
+                "status": "ok",
+                "service": "deriv-sniper",
+                "symbols": list(SYMBOLS),
+                "deriv": getattr(client, "state", "starting"),
+                "streams": getattr(client, "ready_count", 0),
+                "prices": prices,
+                "recent_signals": list(holder.get("recent_signals", [])),
+            }
+
+        def _send_json(self, payload: dict, include_body: bool) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw) if include_body else 0))
+            self.end_headers()
+            if include_body:
+                self.wfile.write(raw)
+
+        def _send_html(self, html: str, include_body: bool) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw) if include_body else 0))
+            self.end_headers()
+            if include_body:
+                self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *args) -> None:
+            logger.debug("health " + fmt, *args)
+
+    server = HealthServer((host, port), Handler)
+    thread = threading.Thread(target=server.serve_forever, name="health", daemon=True)
+    thread.start()
+    logger.info("Dashboard & health server listening on %s:%s", host, port)
+    return server
+
+
+async def _serve(holder: dict) -> None:
+    settings = holder["settings"]
+    telegram = Telegram(settings.telegram_bot_token, settings.telegram_chat_id)
+    holder["telegram"] = telegram
+    engine = SniperEngine()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_stop(signum, _frame) -> None:
+        logger.info("Received signal %s", signum)
+        loop.call_soon_threadsafe(stop.set)
+
+    signal.signal(signal.SIGINT, _request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _request_stop)
+
+    try:
+        await telegram.send(STARTUP_TEXT)
+        logger.info("Startup alert delivered")
+    except urllib.error.HTTPError:
+        raise SystemExit("Telegram rejected the startup message; check the bot token and chat id")
+    except Exception:
+        logger.exception("Startup alert was not delivered; signal alerts will retry")
+
+    async def on_candle_close(symbol: str, granularity: int, epoch: int) -> None:
+        if stop.is_set() or granularity != 60:
+            return
+        client = holder["client"]
+        if client.ready_count < len(SYMBOLS) * 6:
+            return
+        books = client.closed_candles(symbol, epoch + granularity)
+        signal_alert = engine.evaluate(symbol, books, pip_size=client.pip_size(symbol))
+        if signal_alert is None:
+            return
+        text = signal_alert.markdown()
+        try:
+            await telegram.send(text, parse_mode="Markdown")
+        except Exception:
+            logger.exception("Failed to deliver %s %s alert", signal_alert.side, symbol)
+            return
+        engine.commit(signal_alert)
+        holder["recent_signals"].appendleft(text)
+        logger.info(
+            "Alert %s %s entry=%s sl=%s tp1=%s tp2=%s",
+            signal_alert.side,
+            symbol,
+            signal_alert.entry,
+            signal_alert.stop_loss,
+            signal_alert.tp1,
+            signal_alert.tp2,
+        )
+
+    client = DerivStream(
+        app_id=settings.deriv_app_id,
+        symbols=SYMBOLS,
+        on_candle_close=on_candle_close,
+        ws_url=settings.deriv_ws_url,
+    )
+    holder["client"] = client
+    runner = asyncio.create_task(client.run(), name="deriv-stream")
+    await stop.wait()
+    logger.info("Shutting down")
+    client.stop()
+    try:
+        await asyncio.wait_for(runner, timeout=10)
+    except asyncio.TimeoutError:
+        runner.cancel()
+        try:
+            await runner
+        except asyncio.CancelledError:
+            pass
+
+
+def main() -> None:
+    _configure_logging()
+    settings = load_settings()
+    logger.info(
+        "Deriv sniper starting for %s (signals only, no orders)",
+        ", ".join(SYMBOLS),
+    )
+    holder: dict = {
+        "settings": settings,
+        "client": None,
+        "telegram": None,
+        "recent_signals": deque(maxlen=15),
+    }
+    server = start_health_server(settings.health_host, settings.health_port, holder)
+    try:
+        asyncio.run(_serve(holder))
+    except KeyboardInterrupt:
+        logger.info("Stopped")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
