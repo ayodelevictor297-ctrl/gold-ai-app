@@ -28,9 +28,11 @@ logger = logging.getLogger(__name__)
 OnCandleClose = Callable[[str, int, int], Awaitable[None]]
 
 DERIV_ENDPOINTS = (
-    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
-    "wss://://derivws.com{app_id}&l=EN&brand=deriv",
-    "wss://://derivws.com16929&l=EN&brand=deriv",
+    "wss://://derivws.com",
+    "wss://://derivws.com",
+    "wss://://derivws.com",
+    "wss://://binaryws.com",
+    "wss://ws.derivws.com/websockets/v3?app_id={app_id}&l=EN",
 )
 
 
@@ -77,7 +79,6 @@ class DerivStream:
         self._grans = tuple(TIMEFRAMES.values())
         self._keys = tuple((symbol, gran) for symbol in symbols for gran in self._grans)
         self._on_candle_close = on_candle_close
-        self._custom_ws_url = ws_url
         self._endpoint_index = 0
         self._books: dict[str, dict[int, Book]] = {
             symbol: {gran: Book(granularity=gran, closed=[]) for gran in self._grans}
@@ -96,8 +97,6 @@ class DerivStream:
         self.ready_count = 0
 
     def _next_url(self) -> str:
-        if self._custom_ws_url and "://derivws.com" not in self._custom_ws_url:
-            return self._custom_ws_url
         template = DERIV_ENDPOINTS[self._endpoint_index % len(DERIV_ENDPOINTS)]
         self._endpoint_index += 1
         return template.format(app_id=self._app_id)
@@ -170,7 +169,7 @@ class DerivStream:
         logger.info("Connecting to Deriv market data via %s", url.split("?")[0])
         async with websockets.connect(
             url,
-            origin="https://deriv.com",
+            origin="https://app.deriv.com",
             user_agent_header=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -280,3 +279,5 @@ class DerivStream:
                 if symbol and gran:
                     key = (symbol, int(gran))
                     self._failures[key] = msg
+                    if key in self._ready:
+                        self._ready[key].set()
